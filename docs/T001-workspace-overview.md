@@ -1,6 +1,7 @@
 # T001 — Workspace overview foundation
 
-Branch `feat/t001-workspace-overview`, commit `b28194f`, PR #1. Spec: TASK 1 (Workspace Overview
+Branch `feat/t001-workspace-overview`, commits `b28194f` (feature) and `390cc9d` (lỗi layout đo từ
+phiên nested + harness gọi được cửa ipc), PR #1. Spec: TASK 1 (Workspace Overview
 Foundation) — một fullscreen overview của các workspace và cửa sổ của chúng, chỉ đọc từ state thật
 của compositor.
 
@@ -14,7 +15,7 @@ của compositor.
 | D — trigger | `shell/Bar.qml` | một ô `▦` riêng trong `rightRow`, gọi `ShellState.togglePanel("overview", bar.targetScreen)` |
 | Luật suy luận | `shell/lib/bar.mjs`, `shell/lib/dock.mjs` | `isSpecialWorkspace` xuất khẩu (bar strip và overview cùng một nguồn thật), `appForClass` xuất khẩu để tái sử dụng khớp WM_CLASS → desktop entry |
 | Test | `shell/test/overview.test.mjs` | 18 ca cho các quy tắc trình bày |
-| Harness | `tools/nested.sh`, `tools/nested-test.sh` | chế độ `CATTINUM_NESTED_OVERVIEW` + static guard cho chế độ đó |
+| Harness | `tools/nested.sh`, `tools/nested-test.sh` | chế độ `CATTINUM_NESTED_OVERVIEW` chụp năm frame qua cửa `qs ipc --pid`, cộng static guard cho chế độ đó |
 
 ## Quyết định thiết kế
 
@@ -30,44 +31,74 @@ của compositor.
 - **Escape + click ra scrim** là hai đường đóng; card không là action (focus/close/drag ra ngoài TASK 1).
 - **Số card cửa sổ mỗi card** cắt ở `VISIBLE_WINDOWS_MAX = 6` với `+N more`, model vẫn giữ đủ
   `windows` — cắt là chuyện trình bày, không phải chuyện dữ liệu.
+- **Header là `Item` chứ không phải `Row`**: phiên nested thật in
+  `QML Row at @WorkspaceOverview.qml[146:13]: Cannot specify left, right, horizontalCenter, fill or
+  centerIn anchors for items inside Row. Row will not function.` — bản đầu đặt hint bên phải ngay
+  trong `Row` nên hàng đó im lặng ngừng xếp ô mà không fatal. `nested.sh` giờ chặn mọi dòng
+  `will not function` trong `ui.log`, và `nested-test.sh` ghim chính câu log thật đó làm mẫu.
 
 ## Kiểm chứng
 
 | Bước | Lệnh | Kết quả |
 |---|---|---|
 | UI headless | `node --test shell/test/` | 67 pass, 0 fail (18 ca thuộc `overview.test.mjs`) |
-| QML lint | `qmllint -I $(qmake6 -query QT_INSTALL_QML) shell/*.qml` | rc 0, 0 byte cảnh báo |
-| Luật repo | `cargo test --manifest-path crates/Cargo.toml -p laws` | pass (L10 thấy `overview` vì đã stage `shell/WorkspaceOverview.qml`) |
-| Harness offline | `./tools/nested-test.sh` | 336 passed, 0 failed |
-| Cú pháp script | `bash -n tools/nested.sh` | sạch |
-| Rust tier | chưa chạy lại | diff của task không có file `.rs` nào |
-| Capture nested thật | `CATTINUM_ALLOW_WINDOW=1 CATTINUM_NESTED_OVERVIEW=1 tools/nested.sh S1-T001-workspace-overview` | **KHÔNG chạy được — xem mục dưới** |
+| QML lint | `qmllint -I $(qmake6 -query QT_INSTALL_QML) -I shell shell/*.qml` | rc 0, 0 byte cảnh báo |
+| Luật repo | `cargo test --manifest-path crates/Cargo.toml -p laws` | pass (L10 thấy `overview` vì `shell/WorkspaceOverview.qml` đã tracked; L1/L2/LA2 sạch) |
+| Harness offline | `./tools/nested-test.sh` | 353 passed, 0 failed |
+| Cú pháp script | `bash -n tools/nested.sh`, `bash -n tools/nested-test.sh` | sạch |
+| Rust tier | `./bin/cattinum check` | **GREEN, exit 0** — sáu tier: laws pass, fmt/clippy/test ok, `qmllint` sạch trên 23 file, `node --test` 67 pass, `Hyprland --verify-config` ok, `nested-test.sh` 353 pass, `cattinum-test.sh` 22 pass. Gate đọc working tree nên nó cũng đang mang sweep chưa commit của chủ repo; diff của task này không có file `.rs` nào. |
+| Capture nested thật | `CATTINUM_ALLOW_WINDOW=1 CATTINUM_NESTED_OVERVIEW=1 tools/nested.sh S1-T001-workspace-overview` | **exit 0**, năm frame vào `docs/evidence/` — xem mục dưới |
 
-### Capture nested bị chặn (đo, không suy đoán)
+### Capture nested thật (đo, không suy đoán)
 
-Cả hai lần chạy — có và không có `CATTINUM_NESTED_OVERVIEW` — đều dừng ở cổng lỗi của cảnh nền,
-trước khi khối mode của tôi kịp chạy:
+Run `pid 71061`, `commit 390cc9d-dirty`, `captured 2026-12-05T23:57:41+0700`, instance signature
+`11cbc6c577b84ffb1edf4df3fc5b6128c3ae6947_1796489839_163293125`, output `wayland-2`,
+`CATTINUM_UI_TICK_MS=600000` (đồng hồ đóng băng để đóng/mở so sánh từng byte), bus thật
+không đụng: sha trước và sau bằng nhau (`5fda0678f39a…`).
+
+Bằng chứng đã publish: `S1-T001-workspace-overview-ov-{closed,open,restored,reopen,focus}.{png,txt}`.
+
+| Điều measured | Số đo |
+|---|---|
+| Toggle qua ipc | `qs ipc --pid 71194 call cattinum togglePanel overview` — pid chính run này ghi ra |
+| Hàng đợi panel | `cattinum panel: open overview` 0 → 2, `close overview` 0 → 2 (mở/đóng hai lượt) |
+| Layer của compositor | closed: none; open: `3`; sau đóng: none; mở lại: `3`; sau focus dispatch: `3`; sau lượt đóng cuối: none |
+| Frame khác nhau khi mở | `ov-open` ≠ `ov-closed` (assert), 82887 vs 95014 byte |
+| Khôi phục sạch | `sha256(ov-restored) == sha256(ov-closed)` = `13b0a38b…` |
+| Desktop không đổi, mở lại | `sha256(ov-reopen) == sha256(ov-open)` = `24e5bd10…` — grid publish lại đúng như cũ |
+| Desktop đổi thật | `ov-focus` = `bb861e42…`, khác cả năm frame trước |
+| Workspace trong frame | 2 (1 rỗng + active, 2 có cửa sổ thật) → 1 sau dispatch focus; workspace rỗng inactive bị compositor hủy |
+
+| Rebuild, desktop không đổi | 1 cho lượt mở đầu, 2 cho lượt mở lại — poll 250 ms chạy suốt các lần settle 2.60 s mà chỉ publish một lần mỗi lượt mở (AC-10) |
+| Rebuild, desktop đổi | 3 — grid vẽ lại thật |
+| Dòng lỗi của UI | 0 |
+
+`commit 390cc9d-dirty` là đúng: `-dirty` đến từ sweep chưa commit của chủ repo nằm trong cùng cây làm
+việc, không phải từ harness — mọi dòng script liên quan tới cảnh overview đã ở `390cc9d`.
+
+Hai dòng log từng chặn cảnh nền giờ nằm trong `LIB_PATTERN` **theo đúng message**, không theo họ
+`qt.` hay cả namespace:
 
 ```
-the UI logged 2 error line(s) of its own; library noise is counted separately:
-  WARN quickshell.dbus.objectmanager: Failed to create DBusObjectManagerInterface for "org.bluez" "/" : QDBusError("", "")
-  WARN qt.qpa.services: Failed to register with host portal QDBusError("org.freedesktop.DBus.Error.ServiceUnknown", "The name org.freedesktop.portal.Desktop was not provided by any .service files")
+WARN qt.qpa.services: Failed to register with host portal QDBusError(...)
+WARN quickshell.dbus.objectmanager: Failed to create DBusObjectManagerInterface for "org.bluez" "/" ...
 ```
 
-`OUR_PATTERN='error|exception|critical'` bắt cả hai dòng vì chúng chứa chữ *error* trong
-`QDBusError`, còn `LIB_PATTERN` chỉ lọc các domain GLib (`Json|GLib|Gdk|Gio|Ayatana|Wp`). Nguyên
-nhân là môi trường của bus riêng mà harness khởi động: không có `org.bluez` (`import
-Quickshell.Bluetooth` ở `shell/QuickActions.qml:11`, tồn tại nguyên vẹn ở HEAD và task này không
-động vào file đó) và không có `xdg-desktop-portal`. Bằng chứng attribution: chạy nền không bật mode
-của tôi cho ra đúng hai dòng đó, và `git diff --cached` của task không có dòng nào chứa
-`portal`/`bluez`. Vì vậy frame bằng chứng cho Overview chưa tồn tại; muốn có phải quyết định chuyện
-phân loại lại hai log category kia — điều chỉnh luật thì chủ repo duyệt, tôi không tự nới cổng.
+`nested-test.sh` giữ guard hai chiều: một mẫu cho mỗi message được miễn đúng một lần, và một manager
+khác (`org.a11y.Bus`) vẫn phải bị đếm — nới theo prefix sẽ nuốt cả hai.
+
+Phát hiện ăn theo, chưa sửa: `qs ipc --any-display call …` — cửa mà sweep của chủ repo dùng ở 52 chỗ
+trong `tools/nested.sh` — không phân giải được config. Nó in
+`Could not find "default" config directory or shell.qml in any valid config path.` và **vẫn exit 0**,
+nên cảnh nào đi qua cửa đó đều đo trên một cánh cửa đóng. `nested_ipc` của cảnh overview địa chỉ theo
+pid để không rơi vào bẫy này; phần còn lại là work đang dở của chủ repo nên tôi không đụng.
 
 ## Human AC còn treo
 
-- AC-01: nhìn thấy ô `▦` trên bar và click mở được (máy này chưa chụp được frame).
-- AC-07: Escape đóng sheet; sheet đang giữ `WlrKeyboardFocus.Exclusive` nên chỉ người thật bấm mới tin được.
-- AC-02/AC-03/AC-04/AC-05/AC-06/AC-09: hình ảnh card active/rỗng/focused, không tràn, scrim — cần mắt người.
+- AC-01: nhìn thấy ô `▦` trên bar — đã có frame overview thật, nhưng *click vào ô bar* thì chưa máy
+  nào bấm thay được.
+- AC-07: Escape đóng sheet; sheet đang giữ `WlrKeyboardFocus.Exclusive` nên chỉ người thật bấm mới tin được. Run nested không inject phím hay con trỏ.
+- AC-02/AC-03/AC-04/AC-05/AC-06/AC-09: hình ảnh card active/rỗng/focused, không tràn, scrim — cần mắt người xem frame.
 - AC-11: hotplug monitor không để lại surface mồ côi — cần cắm/rút màn thật.
 - AC-12: panel khác (syspanel, clipboard…) vẫn mở/đóng đúng như trước.
 
@@ -80,6 +111,9 @@ phân loại lại hai log category kia — điều chỉnh luật thì chủ re
 
 ## Task kế tiếp gợi ý
 
-Làm cho chế độ nested chạy được khi bus thiếu `org.bluez`/portal (hoặc cho phép harness chụp khi
-cảnh nền đỏ vì noise của toolkit), rồi mới tới action trên card: bấm card là focus workspace, bấm
-chip là focus window — cả hai đi qua `shell/lib/dispatch.mjs` như mọi action khác.
+- Cửa `qs ipc --any-display` của các mode sweep trong `tools/nested.sh` (52 chỗ) cần đổi sang
+  `nested_ipc` như cảnh overview: hiện tại mọi assert đi qua nó đều đúng trên một cánh cửa đóng, nên
+  các cảnh media/network/launcher/calendar/runner chưa thực sự đo gì. Đây là work đang dở của chủ repo
+  nên tôi để nguyên.
+- Action trên card: bấm card là focus workspace, bấm chip là focus window — cả hai đi qua
+  `shell/lib/dispatch.mjs` như mọi action khác.

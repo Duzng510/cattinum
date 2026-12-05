@@ -1,0 +1,27 @@
+evidence S1-T001-workspace-overview — focus
+run:                     pid 71061, commit 390cc9d-dirty, captured 2026-12-05T23:57:41+0700
+panel:                   overview, one surface across closed/open/restored/reopen/focus
+sha256 ov-closed:        13b0a38bf74a933686add6dec5dbc34a613fb841562f080b476cbe56bdc122a2
+sha256 ov-open:          24e5bd10e2e7881c2601189647b3e4a9d7bf22a818d8278aa17d117cda9188ca
+sha256 ov-restored:      13b0a38bf74a933686add6dec5dbc34a613fb841562f080b476cbe56bdc122a2
+sha256 ov-reopen:        24e5bd10e2e7881c2601189647b3e4a9d7bf22a818d8278aa17d117cda9188ca
+sha256 ov-focus:         bb861e42d74364f93f2652bb19869c967580e57774a50a1124963c8eb1192aec
+open differs from closed: yes (asserted) — the sheet painted over the desktop
+restored equals closed:  yes (asserted, clock frozen) — the desktop comes back, nothing leaks
+reopen equals open:      yes (asserted) — an unchanged desktop publishes the same grid twice
+compositor level:        closed: none; open: [3 ]; after the close: [none]; re-opened: [3 ]; after the focus dispatch: [3 ]; after the final close: [none] — 3 is the overlay level, read from hyprctl layers
+workspaces in frame:     2 reported by the nested compositor: 1 empty and active, 2 occupied by the one real window — moved by this harness's own hl.dsp.window.move and read back from hyprctl clients; 1 after the focus dispatch (1 destroyed as an empty inactive workspace)
+rebuilds, unchanged desktop: 1 open, 2 after re-open — the 250 ms poll ran through 2.60s settles and published once per open (AC-10)
+rebuilds, changed desktop: 3 — focusing 2 removed the empty card and focused a window chip, and the grid repainted (focus frame differs, asserted)
+decisive check:          'cattinum panel: open/close overview' in ui.log (open 0 → 2, close 0 → 2) — the toggle reached the registry, not a stray surface
+ipc door:                qs ipc --pid 71194 call cattinum togglePanel overview — the pid this run wrote, so the call cannot land on another session
+clock frozen:            CATTINUM_UI_TICK_MS=600000 — closed/restored are byte-comparable; the diff is the sheet, not a ticking clock
+escape (Human AC):       this run never presses a key or injects a pointer — Escape and the bar cell's own click are judged on the live session
+ui error lines:          0
+frame source:            the nested output itself (grim, no crop) — instance cattinum
+display:                 wayland-2 (nested, instance cattinum)
+hyprland state:          HYPRLAND_INSTANCE_SIGNATURE=11cbc6c577b84ffb1edf4df3fc5b6128c3ae6947_1796489839_163293125 (nested, not the live session)
+dbus_private_socket: /run/user/1000/cattinum/bus.71061
+real_bus_sha_before: 5fda0678f39a545270a1cd677e9222b53e141f940e835002a826d7e899c8ec82
+real_bus_sha_after: 5fda0678f39a545270a1cd677e9222b53e141f940e835002a826d7e899c8ec82
+real_bus_untouched: yes

@@ -1,0 +1,18 @@
+evidence S1-T001-workspace-overview — with-bar
+run:                 pid 71061, commit 390cc9d-dirty, captured 2026-12-05T23:57:26+0700
+sha256 without-bar:  87ae83fe9917488619384ff04bfaeae8419c13f59218d632b6394446d4cdb7b5
+sha256 with-bar:     d7caece7369ea4043f60544a4dc7e5b271c2bf4e39ad95a45690004f568bed10
+frames differ:       yes
+ui error lines:      0
+library diagnostics: 2
+ui rss single-proc:  310.562 MB
+core handshake:      [34m DEBUG[97m qml[0m: cattinum core: proto=undefined feeds=?
+wallpaper:           [34m DEBUG[97m qml[0m: cattinum wallpaper: gradient (no wallpaper chosen)
+wallpaper layer:     0
+display:             wayland-2 (nested, instance cattinum)
+hyprland state:      HYPRLAND_INSTANCE_SIGNATURE=11cbc6c577b84ffb1edf4df3fc5b6128c3ae6947_1796489839_163293125 (nested, not the live session)
+frame source:        the nested output itself, captured inside the nested session (grim, no crop)
+dbus_private_socket: /run/user/1000/cattinum/bus.71061
+real_bus_sha_before: 5fda0678f39a545270a1cd677e9222b53e141f940e835002a826d7e899c8ec82
+real_bus_sha_after: 5fda0678f39a545270a1cd677e9222b53e141f940e835002a826d7e899c8ec82
+real_bus_untouched: yes
