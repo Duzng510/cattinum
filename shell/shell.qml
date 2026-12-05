@@ -151,6 +151,9 @@ ShellRoot {
     // External doors, the Quickshell equivalent of the AGS request handler:
     //   qs ipc call cattinum togglePanel calendar
     //   qs ipc call cattinum osd volume
+    // A QML function with no declared return type is exposed as `void` (measured through
+    // `qs ipc show`), and the ipc client then prints nothing for it — so a door whose verdict the
+    // harness reads out of the reply must say `: string` or the scene classifies an empty answer.
     IpcHandler {
         target: "cattinum"
 
@@ -160,22 +163,22 @@ ShellRoot {
         function close() {
             ShellState.closePanel();
         }
-        function panels() {
+        function panels(): string {
             return ShellState.panelNames.join(",");
         }
-        function launcher(query: string) {
+        function launcher(query: string): string {
             return ShellState.requestLauncher(query);
         }
-        function calendar(delta: string) {
+        function calendar(delta: string): string {
             return ShellState.requestCalendar(delta);
         }
-        function runner(input: string) {
+        function runner(input: string): string {
             return ShellState.requestRunner(input);
         }
-        function screenshot(argv: string) {
+        function screenshot(argv: string): string {
             return ShellState.requestScreenshot(argv);
         }
-        function trayMenu(id: string) {
+        function trayMenu(id: string): string {
             return ShellState.requestTrayMenu(id);
         }
         function osd(channel: string) {

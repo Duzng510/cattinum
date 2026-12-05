@@ -569,44 +569,31 @@ check_rc "the hermetic bus config does not enable service activation" 1 "$?"
 grep -Fq '<allow own="*"/>' "$REPO/tools/nested-bus.conf"
 check_rc "the hermetic bus config still lets our own clients own names" 0 "$?"
 # The UI must be pointed at the private bus and only build a notification daemon
-# behind the van. Every private-bus client this run starts carries the address inline:
-# the nested Hyprland, both qs -p branches, the panel's `togglePanel` call, the
-# four notification-mode calls (owner lookup ×2 + `gdbus Notify` + `gdbus
-# CloseNotification`), the two OSD request lines (hide + the preview loop), and the
-# six tray-mode calls (watcher-owner lookup ×2, the `gjs` tray-stub launch, the two
-# `RegisteredStatusNotifierItems` reads, and the `UnregisterStatusNotifierItem` that
-# closes the item), the three hidden-scene calls (the `panels` roster
-# read plus one `toggle` to build and one to hide each window), and the one clipboard-
-# scene `toggle clipboard` — and the two launcher-scene calls (the
-# `toggle launcher` open and the seam `launcher <query>` request), the two calendar-scene
-# calls (the `toggle calendar` open and the seam `calendar <delta>` request), the
-# three screenshot-scene calls (the `toggle screenshot` open and the two seam verbs,
-# `screenshot rect …` and `screenshot capture`), and the three runner-scene calls (the
-# `toggle runner` open and the two seam `runner <command>` requests, the half-typed stem and the
-# non-allowlisted verb) — plus the four tray-menu-scene calls
-# (the menu-stub launch, the seam `tray menu <id>` request, the `toggle syspanel` dismiss, and
-# the watcher `UnregisterStatusNotifierItem`) — plus the two quickactions-scene calls (the
-# `toggle quickactions` open and the `toggle quickactions` close) — plus the two media-scene calls
-# (the `toggle media` open and the `toggle media` close) — plus the two network-scene calls
-# (the `toggle network` open and the `toggle network` close, plus the one
-# `osd hide` quiesce line the network grabs call before each frame) — those groups are
-# why neither a toast, a capture request, a tray item, nor a panel can reach the
-# desktop's real session.
-# and the two exit-ramp calls: the osd mode previews a channel a third time to photograph
-# the fade, and the notif mode quiesces the OSD before each grab, so the count moved 41 → 43.
-# and the four clients of the reduced-motion mode (one `osd hide` quiesce, the two `toggle
-# calendar` frames, one `osd preview volume`), so the count moved 43 → 47.
-# and the two toggles of the overview mode (the `toggle overview` open and the `toggle overview`
-# close — the scene's workspace focus and layer reads go through hyprctl/hl.dsp, not the bus),
-# so the count moved 47 → 49.
-# and the overview scene's four toggles now share one `nested_ipc` helper, so the literal appears
-# once instead of twice: the count moved 49 → 48. The helper addresses the UI by the pid this run
-# recorded, because `qs ipc --any-display` cannot resolve a config that is not under an XDG config
-# directory — measured 2026-12-05, it answers `Could not find "default" config directory or
-# shell.qml in any valid config path.` and still exits 0, so a scene using it fails on a missing
-# log line rather than on the door.
-check "the private bus address is exported to every client this run starts" 48 \
+# behind the van. Every private-bus client this run starts carries the address inline, and the
+# ledger is now short because the ipc door is one place:
+#   2  the door helpers `nested_ipc` and `nested_ipc_bound`
+#   1  the nested Hyprland launch
+#   2  the two `qs -p` branches that start the UI
+#   4  the notification mode (owner lookup ×2, `gdbus Notify`, `gdbus CloseNotification`)
+#   6  the tray mode (watcher-owner lookup ×2, the `gjs` tray-stub launch, the two
+#      `RegisteredStatusNotifierItems` reads, the `UnregisterStatusNotifierItem`)
+#   2  the tray-menu mode (the menu-stub `gjs` launch and its `gdbus` call)
+# Every `qs ipc` the harness makes used to carry the address at the call site, 48 of them; the
+# sweep that routed the scenes through the door moved 31 of those into the two helper lines above,
+# so the pin is 17 and it only grows when a genuinely new non-ipc client appears.
+check "the private bus address is exported to every client this run starts" 17 \
     "$(grep -Fc 'DBUS_SESSION_BUS_ADDRESS="$BUS_ADDR"' "$NS")"
+# The door law. A scene that composes its own `qs ipc` line can pick the `--any-display` form,
+# which was measured answering `Could not find "default" config directory or shell.qml in any valid
+# config path.` with exit 0 — a scene behind it is green on a closed door. The pid-addressed form is
+# therefore allowed to exist in exactly two lines, the two helpers, and nowhere else; and the dead
+# form may not appear in code at all, only in the comment that forbids it. The pin reads the call
+# line, so a helper whose `qs ipc` is wrapped onto its own line counts once, not twice — the rewrite
+# that breaks it goes red rather than quiet.
+check "only the door helpers invoke the ipc client by the recorded pid" 2 \
+    "$(grep -F 'call cattinum "$@"' "$NS" | grep -c 'qs ipc --pid "$(cat "$PIDDIR/ui.pid"')"
+check "the dead any-display door is named only in the comment that forbids it" 0 \
+    "$(grep -Fn -- '--any-display' "$NS" | grep -Ev '^[0-9]+: *#' | wc -l | tr -d ' ')"
 
 # The media panel mode. Static-source guards (the same instrument shape used for
 # quickactions): the mode must key on the registered name `media`, must freeze the bar clock so
@@ -698,10 +685,10 @@ check "the overview mode publishes one publish per open of an unchanged desktop"
 check "the overview mode photographs five states" 0 \
     "$(grep -Fc 'for state in closed open restored reopen focus' "$NS" | awk '{print ($1==1)?0:1}')"
 # The door. `--any-display` was measured answering a config error with exit 0, so a scene can only
-# prove the toggle by the shell's own log line; the call itself must name the instance this run
-# started, both so it works and so it cannot reach another session (L1).
-check "the overview mode addresses the ipc door by the pid it recorded" 0 \
-    "$(grep -Fc 'qs ipc --pid "$(cat "$PIDDIR/ui.pid"' "$NS" | awk '{print ($1>=1)?0:1}')"
+# prove the toggle by the shell's own log line; the overview scene reaches it through the shared
+# helper, which names the instance this run started (L1) — pinned against the raw command above.
+check "the overview toggles go through the shared door helper" 0 \
+    "$(grep -Fc 'reply="$(nested_ipc togglePanel "$OV_NAME")"' "$NS" | awk '{print ($1==1)?0:1}')"
 check "the overview mode reports a process that died on the toggle" 0 \
     "$(grep -Fc 'a process of this run died on the toggle' "$NS" | awk '{print ($1>=1)?0:1}')"
 
@@ -1230,9 +1217,9 @@ grep -Fq 'nested_runner_reply_of' "$NS"
 check_rc "the seam reply is classified by the harness helper, not an exit code" 0 "$?"
 # The scene drives commands outside the allowlist so the door is never reached — the capture must
 # not be the harness's word that nothing ran, so both submitted verbs are asserted in the scene text.
-grep -Fq 'qs ipc --any-display call cattinum runner htop' "$NS"
+grep -Fq 'nested_ipc runner htop' "$NS"
 check_rc "the scene submits a non-allowlisted command (no process spawns on a real session)" 0 "$?"
-grep -Fq 'qs ipc --any-display call cattinum runner ki' "$NS"
+grep -Fq 'nested_ipc runner ki' "$NS"
 check_rc "the scene submits a half-typed stem so the suggestion filter is exercised" 0 "$?"
 # Order: the seam must be exported before the UI starts, or the request door never opens (the same
 # property as the clip van / OSD arm / calendar seam).
@@ -1280,7 +1267,7 @@ grep -Fq 'export CATTINUM_TRAY_MENU=1' "$NS"
 check_rc "the popover seam is armed by the scene" 0 "$?"
 grep -Fq 'SNI_MENU=1 gjs "$REPO/tools/tray-stub.js"' "$NS"
 check_rc "the scene launches a menu-exporting StatusNotifier stub" 0 "$?"
-grep -Fq 'qs ipc --any-display call cattinum trayMenu "$TRAY_SNI_ID"' "$NS"
+grep -Fq 'nested_ipc trayMenu "$TRAY_SNI_ID"' "$NS"
 check_rc "the menu is popped through the request seam, not a pointer" 0 "$?"
 grep -Fq 'nested_tray_reply_of' "$NS"
 check_rc "the seam reply is classified by the harness helper, not an exit code" 0 "$?"
