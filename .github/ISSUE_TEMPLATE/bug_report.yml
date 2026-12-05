@@ -1,0 +1,57 @@
+name: Bug report
+description: Report a behaviour that is wrong in cattinum
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        A UI bug on a machine without the exactly versioned Hyprland/Quickshell may be a missing
+        prerequisite rather than a bug.
+  - type: input
+    id: version
+    attributes:
+      label: Version / commit
+      description: Output of `git rev-parse --short HEAD`, or a release name
+    validations:
+      required: true
+  - type: dropdown
+    id: tier
+    attributes:
+      label: Where it broke
+      options:
+        - Gate (a tier is red or reports the wrong thing)
+        - Bar / widget
+        - Panel / popup / OSD
+        - cattinum-core / CLI
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: Commands run, actions taken, state beforehand
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected vs actual
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Evidence
+      description: Log or screenshot; for UI bugs state the Hyprland/AGS/GJS versions (AGENTS baseline)
+    validations:
+      required: false
+  - type: checkboxes
+    id: hygiene
+    attributes:
+      label: Checks
+      options:
+        - label: Reproducing used no `sudo`, no package install, no `curl | bash` (SAFETY L5)
+          required: true
+        - label: Reproducing did not touch another desktop session
+          required: true

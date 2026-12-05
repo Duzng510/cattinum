@@ -1,0 +1,8 @@
+* text=auto eol=lf
+LICENSE.md -text
+NOTICE.md text
+*.png binary
+*.jpg binary
+*.woff2 binary
+tools/*.sh eol=lf
+bin/* eol=lf

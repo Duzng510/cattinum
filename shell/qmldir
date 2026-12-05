@@ -1,0 +1,22 @@
+module cattinum.shell
+singleton Theme 1.0 Theme.qml
+singleton ShellState 1.0 ShellState.qml
+singleton Notifyd 1.0 Notifyd.qml
+Core 1.0 Core.qml
+PanelFrame 1.0 PanelFrame.qml
+Bar 1.0 Bar.qml
+Notifications 1.0 Notifications.qml
+Osd 1.0 Osd.qml
+Tooltip 1.0 Tooltip.qml
+ClickAway 1.0 ClickAway.qml
+MediaPanel 1.0 MediaPanel.qml
+NetworkPanel 1.0 NetworkPanel.qml
+CalendarPanel 1.0 CalendarPanel.qml
+LauncherPanel 1.0 LauncherPanel.qml
+ClipboardPanel 1.0 ClipboardPanel.qml
+ScreenshotOverlay 1.0 ScreenshotOverlay.qml
+SysPanel 1.0 SysPanel.qml
+QuickActions 1.0 QuickActions.qml
+Dock 1.0 Dock.qml
+Wallpaper 1.0 Wallpaper.qml
+Runner 1.0 Runner.qml

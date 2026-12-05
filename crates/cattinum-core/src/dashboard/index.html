@@ -1,0 +1,101 @@
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
+<!-- Copyright (C) 2026 Duzng510 -->
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>cattinum — system</title>
+<style>
+:root{--bg:#101318;--panel:#171b22;--ink:#e6e9ef;--dim:#8b93a1;--ac:#7aa2f7;--ok:#9ece6a;--net:#bb9af7;--line:#232833}
+*{box-sizing:border-box;margin:0}
+body{background:var(--bg);color:var(--ink);font:14px/1.4 system-ui;padding:16px;min-height:100vh}
+header{display:flex;gap:8px;margin-bottom:14px}
+.tab{padding:6px 14px;border:1px solid var(--line);border-radius:8px;color:var(--dim)}
+.tab.on{border-color:var(--ac);color:var(--ink)}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:12px}
+.card h3{font-size:11px;color:var(--dim);text-transform:uppercase;letter-spacing:.06em;font-weight:600}
+.card .v{font-size:22px;font-variant-numeric:tabular-nums;margin-top:4px}
+.card .s{font-size:11px;color:var(--dim);margin-top:2px}
+.na{color:var(--dim)}
+canvas{display:block;width:100%;height:150px;background:var(--panel);border:1px solid var(--line);border-radius:10px;margin-top:10px}
+</style>
+</head>
+<body>
+<header><div class="tab on">System</div></header>
+<div class="grid">
+<div class="card"><h3>CPU</h3><div class="v" id="cpu">n/a</div><div class="s">all cores, since last read</div></div>
+<div class="card"><h3>Memory</h3><div class="v" id="mem">n/a</div><div class="s" id="memsub">no reading</div></div>
+<div class="card"><h3>Temperature</h3><div class="v" id="temp">n/a</div><div class="s">hottest zone</div></div>
+<div class="card"><h3>Network</h3><div class="v" id="net">n/a</div><div class="s" id="netsub">non-loopback</div></div>
+<div class="card"><h3>Disk</h3><div class="v" id="disk">n/a</div><div class="s" id="disksub">/</div></div>
+</div>
+<canvas id="chart" width="1200" height="300"></canvas>
+<script>
+"use strict";
+// Poll `/stats` every 1000 ms (MVP — spec S5 §2: no SSE). A `null` value
+// means the sensor is unavailable: the cell prints "n/a", the chart skips the
+// point — never a fake number.
+const HIST = 90;
+const series = { cpu: [], mem: [], net: [] };
+const $ = (id) => document.getElementById(id);
+function fmt(v, unit) { return v == null ? null : (Math.round(v * 10) / 10) + " " + unit; }
+function set(id, txt) {
+  const el = $(id);
+  if (txt == null) { el.textContent = "n/a"; el.classList.add("na"); }
+  else { el.textContent = txt; el.classList.remove("na"); }
+}
+const kb = (v) => (v == null ? null : (v / 1024).toFixed(1));
+async function tick() {
+  let d = null;
+  try {
+    const r = await fetch("/stats");
+    if (r.ok) d = await r.json();
+  } catch (e) { /* server closed: honest view — never keep stale numbers */ }
+  if (!d) {
+    for (const id of ["cpu", "mem", "temp", "net", "disk"]) set(id, null);
+    $("memsub").textContent = "no reading";
+    return;
+  }
+  set("cpu", fmt(d.cpu_pct, "%"));
+  const mp = d.mem_total_mib ? d.mem_used_mib / d.mem_total_mib * 100 : null;
+  set("mem", d.mem_used_mib == null ? null : fmt(mp, "%"));
+  $("memsub").textContent = d.mem_total_mib ? d.mem_used_mib + " / " + d.mem_total_mib + " MiB" : "no reading";
+  set("temp", fmt(d.temp_c, "°C"));
+  set("net", d.net_down_bps == null ? null : "↓" + kb(d.net_down_bps) + " ↑" + kb(d.net_up_bps) + " KB/s");
+  set("disk", fmt(d.disk_used_pct, "%"));
+  $("disksub").textContent = d.disk_total_gib != null
+    ? "free " + d.disk_free_gib + " of " + d.disk_total_gib + " GiB (/)"
+    : "no reading";
+  series.cpu.push(d.cpu_pct);
+  series.mem.push(mp);
+  series.net.push(d.net_down_bps);
+  for (const k of Object.keys(series)) series[k] = series[k].slice(-HIST);
+  draw();
+}
+function draw() {
+  const c = $("chart"), ctx = c.getContext("2d"), W = c.width, H = c.height, P = 6;
+  ctx.clearRect(0, 0, W, H);
+  for (const [data, color] of [[series.cpu, "#7aa2f7"], [series.mem, "#9ece6a"], [series.net, "#bb9af7"]]) {
+    const live = data.filter((v) => v != null);
+    if (!live.length) continue;
+    const max = Math.max(1, ...live);
+    ctx.beginPath();
+    let started = false;
+    data.forEach((v, i) => {
+      if (v == null) return;
+      const x = P + (W - 2 * P) * (i / (HIST - 1));
+      const y = H - P - (H - 2 * P) * (v / max);
+      if (started) ctx.lineTo(x, y); else { ctx.moveTo(x, y); started = true; }
+    });
+    ctx.strokeStyle = color; ctx.lineWidth = 2; ctx.stroke();
+    ctx.lineTo(W - P, H - P); ctx.lineTo(P, H - P); ctx.closePath();
+    ctx.globalAlpha = 0.15; ctx.fillStyle = color; ctx.fill(); ctx.globalAlpha = 1;
+  }
+}
+tick();
+setInterval(tick, 1000);
+</script>
+</body>
+</html>

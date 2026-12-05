@@ -1,0 +1,6 @@
+/target
+crates/target
+**/node_modules
+*.log
+.XDG-*
+.DS_Store

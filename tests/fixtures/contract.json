@@ -1,0 +1,8 @@
+{
+  "proto": 1,
+  "feeds": ["sysinfo", "screentime", "clipboard", "launcher", "gamma"],
+  "actions": { "clipboard": ["list", "pin", "delete", "wipe", "copy", "push"], "launcher": ["search"] },
+  "lease_floor_ms": 100,
+  "lease_default_ms": 2000,
+  "event_field": "event"
+}

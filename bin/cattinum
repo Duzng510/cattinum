@@ -1,0 +1,285 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Duzng510
+#
+# The one entry point for working on Cattinum (D-012). Everything it touches
+# lives in the repo or in $XDG_RUNTIME_DIR/cattinum — never in another
+# session's config.
+set -euo pipefail
+
+REPO="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
+RUNTIME="${CATTINUM_RUNTIME_DIR:-${XDG_RUNTIME_DIR:-/tmp}/cattinum}"
+PIDFILE="$RUNTIME/core.pid"
+UI_PIDFILE="$RUNTIME/ui.pid"
+# CATTINUM_CORE / CATTINUM_QS exist only so tools/cattinum-test.sh can drive the orchestration
+# with a temporary runtime dir and a fake daemon/shell executable. Unset, they resolve to
+# exactly what the commands used to hard-code, so nothing else changes (AGENTS: one
+# authoritative source per value — the override is for tests, not for real runs).
+CORE="${CATTINUM_CORE:-$REPO/crates/target/debug/cattinum-core}"
+QS="${CATTINUM_QS:-qs}"
+SHELL_DIR="$REPO/shell"
+CARGO=(cargo)
+
+usage() {
+    cat <<'HELP'
+cattinum <command>
+  check          run every headless layer (repo laws, Rust, UI, Hyprland config)
+  start          bring up cattinum-core then the Quickshell UI (config "shell"); idempotent
+  status         one line for the daemon and one for the UI, states kept apart
+  stop           close the UI instance then the daemon, signalling only our own records
+  core-build     build the Rust workspace
+  core-start     start cattinum-core in the background, record its pidfile
+  core-stop      stop only the daemon this script recorded
+  core-status    ask the daemon for status, one JSON line
+  dashboard      web sysinfo dashboard on 127.0.0.1 (opt-in, Ctrl+C to close;
+                 CATTINUM_DASHBOARD_PORT=<n> or: dashboard --port <n>, default 8765)
+  ui             run the Quickshell shell from shell/ (no ~/.config writes)
+  wallpaper      choose the desktop image: list | show | set <file> | next | clear
+  dock           pin apps to the dock: list | show | pin <id> | unpin <id> | clear
+  migrate        preview importing the approved files from the old data namespace
+                 (read-only source); add --apply to copy. Never runs on start.
+  nested <stem>  capture visual evidence in a nested Hyprland (opens a window)
+                 CATTINUM_NESTED_CLICK_WAIT=<s> also waits for a real workspace-pill
+                 click: it proves the move with hyprctl on the nested instance and
+                 asserts the bar band repainted (the accent pill travelled). The
+                 nested window has to be actually visible — the harness refuses to
+                 publish a crop it cannot prove is our bar.
+  perf [stem] [--scene s1-idle|s2-hidden|s2-panel|s3-hidden|s3-launcher] [--cycle]
+                 measure a budget in the same nested loop: 3 samples 20 s apart
+                 inside 60 s idle, RSS over the whole UI process tree, CPU from
+                 /proc tick deltas. s1-idle (the default) is the S1 reference;
+                 s2-hidden measures the S2 scene with every registered panel
+                 built then hidden; s2-panel measures one panel left open;
+                 s3-hidden is that cycle over the enlarged S3 roster (the five
+                 utility windows, a 12-window resting set); s3-launcher measures
+                 the launcher open with a completed fixture-tree scan;
+                 --cycle runs two idle gates with every panel cycled between
+                 them and asserts D-041's rest band on the second gate.
+  help           this text
+HELP
+}
+
+# The runtime directory is created by the commands that need it, not at source
+# time: `migrate` is a preview-first read of user data and must not leave a
+# runtime dir behind (T047).
+
+# --- runtime orchestration helpers -------------------------------------------
+# Readiness is a real round-trip over the socket, never a pid check: `cattinum-core
+# status` exits non-zero when nothing answers (crates/cattinum-core/tests/cli.rs), and
+# the daemon can run with WAYLAND_DISPLAY unset (L4), so this needs no compositor.
+core_up() { CATTINUM_RUNTIME_DIR="$RUNTIME" "$CORE" status >/dev/null 2>&1; }
+
+ui_up() { [ -f "$UI_PIDFILE" ] && kill -0 "$(cat "$UI_PIDFILE")" 2>/dev/null; }
+
+wait_for_core() {
+    for _ in $(seq 1 25); do core_up && return 0; sleep 0.2; done
+    return 1
+}
+
+# L1: signal only the pid our own pidfile recorded, plus children derived from
+# /proc under that pid — never a name match. The "pidfile" token on every kill
+# line is what the scanner checks for.
+stop_ui() {
+    if [ -f "$UI_PIDFILE" ]; then
+        local pid child
+        pid="$(cat "$UI_PIDFILE")"
+        # Cooperative close first: qs targets the instance by pid, never by name.
+        "$QS" kill --pid "$pid" >/dev/null 2>&1 || true # pidfile-scoped: the pid we started
+        for _ in $(seq 1 15); do
+            kill -0 "$pid" 2>/dev/null || break # pidfile wait: break once recorded pid is gone
+            sleep 0.2
+        done
+        if kill -0 "$pid" 2>/dev/null; then # pidfile still alive after cooperative quit
+            for child in $(cat "/proc/$pid/task/$pid/children" 2>/dev/null); do
+                kill "$child" 2>/dev/null || true # pidfile-derived child, not a name match
+            done
+            kill "$pid" 2>/dev/null || true # pidfile-scoped: only the wrapper we started
+            echo "ui: quit did not take, signalled the recorded pidfile process"
+        fi
+        rm -f "$UI_PIDFILE"
+        echo "ui: stopped"
+    else
+        echo "ui: not running (no pidfile at $UI_PIDFILE)"
+    fi
+}
+
+stop_core() {
+    if [ ! -f "$PIDFILE" ]; then
+        echo "core: not started by this script (no pidfile at $PIDFILE) — left running"
+        return 0
+    fi
+    local pid
+    pid="$(cat "$PIDFILE")"
+    # A recorded pid that is alive but whose socket never answers is the dead-daemon
+    # case the spec insists we distinguish; the RPC quit is attempted only when it
+    # genuinely speaks.
+    if core_up; then
+        "$CORE" quit >/dev/null 2>&1 || true
+    else
+        echo "core: recorded pidfile pid $pid did not answer over the socket"
+    fi
+    for _ in $(seq 1 25); do
+        kill -0 "$pid" 2>/dev/null || break # pidfile wait: RPC quit exits the daemon on its own
+        sleep 0.2
+    done
+    if kill -0 "$pid" 2>/dev/null; then # pidfile-scoped fallback, never by name
+        kill "$pid" 2>/dev/null || true # pidfile-scoped: only the daemon our pidfile recorded
+        echo "core: quit did not take, signalled the recorded pidfile process"
+    fi
+    # Our daemon owns its socket; a reused one (no pidfile) is left untouched above.
+    rm -f "$PIDFILE" "$RUNTIME/core.sock"
+    echo "core: stopped"
+}
+
+cmd_start() {
+    mkdir -p "$RUNTIME"
+    if ! command -v "$QS" >/dev/null 2>&1; then
+        echo "start: '$QS' not found on PATH — the UI needs Quickshell 0.3 (see AGENTS.md baseline)."
+        echo "start: no daemon was started."
+        exit 1
+    fi
+    if [ ! -x "$CORE" ]; then
+        "$0" core-build || { echo "start: could not build cattinum-core"; exit 1; }
+    fi
+    if core_up; then
+        echo "core: already running — reusing the daemon answering $RUNTIME/core.sock"
+    else
+        rm -f "$PIDFILE" # clear a stale record so a dead pid is never reused
+        CATTINUM_RUNTIME_DIR="$RUNTIME" "$CORE" start >"$RUNTIME/core.out" 2>&1 &
+        echo $! > "$PIDFILE"
+        if wait_for_core; then
+            echo "core: started, pid $(cat "$PIDFILE"), socket $RUNTIME/core.sock"
+        else
+            local dpid
+            dpid="$(cat "$PIDFILE")"
+            kill "$dpid" 2>/dev/null || true # pidfile-scoped: undo our own half-start
+            rm -f "$PIDFILE" "$RUNTIME/core.sock"
+            echo "start: cattinum-core never answered over $RUNTIME/core.sock — rolled back, nothing left running. See $RUNTIME/core.out"
+            exit 1
+        fi
+    fi
+    if ui_up; then
+        echo "ui: already running — reusing config shell, pid $(cat "$UI_PIDFILE")"
+    else
+        rm -f "$UI_PIDFILE"
+        ( exec "$QS" -p "$SHELL_DIR" ) >"$RUNTIME/ui.log" 2>&1 &
+        echo $! > "$UI_PIDFILE"
+        sleep 1
+        if ui_up; then
+            echo "ui: started, pid $(cat "$UI_PIDFILE"), config shell, log $RUNTIME/ui.log"
+        else
+            rm -f "$UI_PIDFILE"
+            echo "start: Quickshell config shell exited at once — see $RUNTIME/ui.log"
+            exit 1
+        fi
+    fi
+}
+
+cmd_status() {
+    local core_state ui_state pid
+    if core_up; then
+        if [ -f "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null; then
+            core_state="running, socket responding (pid $(cat "$PIDFILE"))"
+        else
+            core_state="responding, but no live pidfile here — reused or started outside bin/cattinum"
+        fi
+    elif [ -f "$PIDFILE" ]; then
+        pid="$(cat "$PIDFILE")"
+        if kill -0 "$pid" 2>/dev/null; then # pidfile: pid alive but the socket is silent
+            core_state="UNHEALTHY: pid $pid alive, $RUNTIME/core.sock not answering"
+        else
+            core_state="STALE pidfile: pid $pid is gone"
+        fi
+    else
+        core_state="not started"
+    fi
+    if [ -f "$UI_PIDFILE" ]; then
+        pid="$(cat "$UI_PIDFILE")"
+        if kill -0 "$pid" 2>/dev/null; then # pidfile liveness only; the UI has no RPC
+            ui_state="running (pid $pid, config shell)"
+        else
+            ui_state="STALE pidfile: pid $pid is gone"
+        fi
+    else
+        ui_state="not running"
+    fi
+    echo "core: $core_state"
+    echo "ui:   $ui_state"
+}
+
+cmd_stop() {
+    stop_ui
+    stop_core
+}
+
+case "${1:-help}" in
+  check)
+    exec "$REPO/tools/verify.sh"
+    ;;
+  start)
+    cmd_start
+    ;;
+  status)
+    cmd_status
+    ;;
+  stop)
+    cmd_stop
+    ;;
+  core-build)
+    "${CARGO[@]}" build --manifest-path "$REPO/crates/Cargo.toml" -p cattinum-core
+    ;;
+  core-start)
+    mkdir -p "$RUNTIME"
+    [ -x "$CORE" ] || "$0" core-build
+    if [ -f "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null; then
+      echo "already running: pid $(cat "$PIDFILE")"
+      exit 0
+    fi
+    CATTINUM_RUNTIME_DIR="$RUNTIME" "$CORE" start &
+    echo $! > "$PIDFILE"
+    sleep 0.3
+    echo "started, pid $(cat "$PIDFILE"), socket $RUNTIME/core.sock"
+    ;;
+  core-stop)
+    [ -f "$PIDFILE" ] || { echo "no pidfile at $PIDFILE"; exit 0; }
+    # L1: signal only the pid this script recorded, and remove the record.
+    kill "$(cat "$PIDFILE")" 2>/dev/null || true
+    rm -f "$PIDFILE"
+    echo "stopped"
+    ;;
+  core-status)
+    [ -x "$CORE" ] || "$0" core-build
+    CATTINUM_RUNTIME_DIR="$RUNTIME" "$CORE" status
+    ;;
+  dashboard)
+    # Opt-in web dashboard (D-063): foreground, Ctrl+C closes it, no daemon
+    # and no pidfile involved — nothing here can touch start/status/stop.
+    [ -x "$CORE" ] || "$0" core-build
+    exec "$CORE" dashboard "${@:2}"
+    ;;
+  ui)
+    mkdir -p "$RUNTIME"
+    exec "$QS" -p "$SHELL_DIR"
+    ;;
+  wallpaper)
+    exec "$REPO/tools/wallpaper.sh" "${@:2}"
+    ;;
+  dock)
+    exec "$REPO/tools/dock.sh" "${@:2}"
+    ;;
+  migrate)
+    # Explicit, preview-first import (T047). Build if needed; the build path
+    # never touches $RUNTIME, so a preview creates neither runtime nor data dirs.
+    [ -x "$CORE" ] || "$0" core-build
+    exec "$CORE" migrate "${@:2}"
+    ;;
+  nested)
+    exec "$REPO/tools/nested.sh" "${2:-manual}"
+    ;;
+  perf)
+    exec "$REPO/tools/perf.sh" "${@:2}"
+    ;;
+  help|*)
+    usage
+    ;;
+esac

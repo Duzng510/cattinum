@@ -1,0 +1,12 @@
+[package]
+name = "laws"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Machine-checked repository laws for Cattinum"
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]

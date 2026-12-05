@@ -1,0 +1,41 @@
+name: Feature request
+description: Propose a capability or a behaviour change
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        cattinum tracks parity with serpantinum (`docs/FEATURE_MATRIX.md`). A proposal that moves away
+        from the matrix has to say why.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What is missing, and which experience does it degrade?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposal
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Bar / widget
+        - Panel / popup / OSD
+        - cattinum-core / CLI
+        - Capture / evidence
+        - Docs / CI
+    validations:
+      required: true
+  - type: textarea
+    id: parity
+    attributes:
+      label: FEATURE_MATRIX / decision link
+      description: Matrix row or D-0xx involved, if any
+    validations:
+      required: false

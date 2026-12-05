@@ -1,0 +1,38 @@
+name: headless
+# Rust tiers only: ubuntu-latest has no Quickshell/QML modules, Hyprland
+# or grim, so the UI tiers run locally through tools/verify.sh instead of faking a red.
+on:
+  push: { branches: [main] }
+  pull_request: {}
+
+# A push to the same PR supersedes the run before it; main never cancels, because two main
+# pushes are two states of the stable line and the older one is the landing record.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  rust:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # L-R1 resolves merge shas against main
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: format
+        run: cargo fmt --manifest-path crates/Cargo.toml --all --check
+
+      - name: clippy
+        run: cargo clippy --manifest-path crates/Cargo.toml --all-targets -- -D warnings
+
+      # All workspace members (crates/Cargo.toml declares members = [laws, cattinum-core] and sets
+      # no default-members), so this one run covers the repo laws too - read off a CI log, which
+      # lists laws/tests/{fixtures_negative,l1_l2_l3_l5_l6_safety,l10_popup_window_gate,
+      # l11_reactive_jsx}.rs among its targets. A separate `cargo test -p laws` step was that same
+      # work, run earlier.
+      - name: rust tests
+        run: cargo test --manifest-path crates/Cargo.toml
