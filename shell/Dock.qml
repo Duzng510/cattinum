@@ -1,10 +1,17 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Duzng510
 
-// The dock (ui/widget/Dock.tsx, T017/T040): one bottom-anchored strip per screen,
-// hidden while nothing is running or pinned. Grouping, order and tooltip text come
-// from `lib/dock.mjs`; clicks go through the one compositor door. The pointer file
-// is watched so pinning/unpinning lands without a restart.
+// The dock (ui/widget/Dock.tsx, T017/T040, smart-dock v1 in T003): one bottom-
+// anchored strip per screen, hidden while nothing is running or pinned. This file
+// only binds live Hyprland objects to the pure model and paints the cells:
+//   - toplevels flatten to plain records carrying a stable discovery id, the WM_CLASS
+//     and the compositor's workspace id;
+//   - every focus transition is folded into a bounded most-recently-focused list
+//     (Dock.nextFocusOrder) so a cell points at the window the user touched last;
+//   - grouping, recency, workspace context, order and tooltip text come from
+//     `lib/dock.mjs`; the model rebuilds only when its rendered state actually moved.
+// Clicks go through the one compositor door (dispatch.mjs). The pointer file is
+// watched so pinning/unpinning lands without a restart.
 import QtQuick
 import Quickshell
 import Quickshell.Hyprland
@@ -39,6 +46,16 @@ PanelWindow {
     property string pointerText: ""
     property int pollMs: 500
 
+    // A per-address sequence keeps the AGS "lowest window id first" order stable
+    // across polls without depending on the compositor's list order. The model and
+    // the focus history are the only things that decide which window a cell targets.
+    property var seqOf: ({})
+    property int seqNext: 1
+    // Most-recently-focused window addresses (front = most recent), kept in the
+    // surface because that is where the compositor focus signal arrives; the pure
+    // model receives it as ordinary data.
+    property var focusOrder: []
+
     function appViews() {
         return DesktopEntries.applications.values.map(e => ({
             id: e.id,
@@ -48,30 +65,53 @@ PanelWindow {
         }));
     }
 
-    // A per-address sequence keeps the AGS "lowest window id first" order stable
-    // across polls without depending on the compositor's list order.
-    property var seqOf: ({})
-    property int seqNext: 1
-
+    // Flatten the live toplevels to plain records and prune the discovery map, so a
+    // destroyed window leaves no residue behind. Returns the windows and the set of
+    // addresses the compositor still reports.
     function windowList() {
         const tops = Hyprland.toplevels.values;
         const out = [];
+        const live = new Set();
         for (const t of tops) {
             const addr = t.address ?? "";
-            let seq = seqOf[addr];
+            if (!addr) continue;
+            live.add(addr);
+            let seq = dock.seqOf[addr];
             if (!seq) {
-                seq = seqNext++;
-                seqOf[addr] = seq;
+                seq = dock.seqNext++;
+                dock.seqOf[addr] = seq;
             }
             const ipc = t.lastIpcObject ?? {};
-            out.push({ id: seq, class: ipc["class"] ?? "", address: addr });
+            const ws = t.workspace;
+            out.push({
+                id: seq,
+                class: ipc["class"] ?? "",
+                address: addr,
+                // Follow the compositor: a real workspace id, which may be negative
+                // for a special workspace, or null when none has been reported yet.
+                workspaceId: (ws && ws.id !== undefined) ? ws.id : null,
+            });
         }
-        return out;
+        const pruned = {};
+        for (const a in dock.seqOf) {
+            if (live.has(a)) pruned[a] = dock.seqOf[a];
+        }
+        dock.seqOf = pruned;
+        return { windows: out, live: live };
     }
 
     function refresh() {
+        const list = dock.windowList();
         const focused = Hyprland.activeToplevel ? (Hyprland.activeToplevel.address ?? "") : "";
-        const next = Dock.dockEntries(dock.windowList(), Dock.parsePinned(dock.pointerText), dock.appViews(), focused);
+        dock.focusOrder = Dock.nextFocusOrder(dock.focusOrder, focused, list.live);
+        const activeWs = Hyprland.focusedWorkspace && Hyprland.focusedWorkspace.id !== undefined
+            ? Hyprland.focusedWorkspace.id : null;
+        const next = Dock.dockEntries(
+            list.windows,
+            Dock.parsePinned(dock.pointerText),
+            dock.appViews(),
+            { focused: focused, focusOrder: dock.focusOrder, activeWorkspaceId: activeWs },
+        );
         if (Dock.dockSignature(next) !== Dock.dockSignature(dock.entries)) dock.entries = next;
     }
 
@@ -101,15 +141,17 @@ PanelWindow {
         }
     }
 
+    // Left click focuses the cell's most recently focused window; middle/right close
+    // the same valid address. A pinned, not-running cell launches the app instead.
+    // The address always comes from Dock.focusAddress, which only ever names a live
+    // window, so a stale or empty one is never interpolated into a dispatch.
     function onTile(entry, button) {
         if (button === Qt.LeftButton && !entry.running) {
             const app = dock.appById(entry.appId);
             if (app) app.execute();
             return;
         }
-        const addr = entry.addresses.length > 0
-            ? (button === Qt.LeftButton ? Dock.focusAddress(entry) : entry.addresses[entry.addresses.length - 1])
-            : "";
+        const addr = Dock.focusAddress(entry);
         const req = button === Qt.LeftButton ? Door.windowFocusRequest(addr) : Door.windowCloseRequest(addr);
         if (req) Hyprland.dispatch(req);
     }
@@ -136,15 +178,29 @@ PanelWindow {
             Repeater {
                 model: dock.entries
                 delegate: Item {
+                    id: tile
                     required property var modelData
                     width: 34
                     height: 34
+                    readonly property var wsList: modelData.workspaces ?? []
+                    readonly property int activeWs: modelData.activeWorkspaceId ?? 0
 
                     Rectangle {
                         anchors.fill: parent
                         radius: Theme.radius
                         color: tileArea.containsMouse ? Theme.surfaceSunken : "transparent"
                         Behavior on color { ColorAnimation { duration: Theme.hoverMs } }
+                    }
+                    // A focused window's cell gets a restrained accent ring rather
+                    // than a second indicator competing with the workspace dots.
+                    Rectangle {
+                        anchors.fill: parent
+                        anchors.margins: 1
+                        radius: Theme.radius
+                        color: "transparent"
+                        visible: modelData.focused
+                        border.width: 1
+                        border.color: Theme.accent
                     }
                     Image {
                         anchors.centerIn: parent
@@ -162,13 +218,50 @@ PanelWindow {
                         font.family: Theme.fontFamily
                         font.pixelSize: Theme.fontTitle
                     }
+                    // Multi-window badge: one count over an app that owns several
+                    // windows, top-right, so grouping stays one icon per application.
                     Rectangle {
+                        visible: (modelData.windowCount ?? 0) > 1
+                        anchors.top: parent.top
+                        anchors.right: parent.right
+                        anchors.topMargin: 1
+                        anchors.rightMargin: 2
+                        width: countText.implicitWidth + 6
+                        height: 12
+                        radius: 6
+                        color: Theme.surfaceSunken
+                        border.width: 1
+                        border.color: Theme.border
+                        Text {
+                            id: countText
+                            anchors.centerIn: parent
+                            text: modelData.windowCount
+                            color: Theme.fg
+                            font.family: Theme.fontFamily
+                            font.pixelSize: 9
+                        }
+                    }
+                    // Workspace context: one dot per distinct workspace the app spans,
+                    // the active one filled with the accent. Missing metadata draws
+                    // nothing rather than inventing a workspace.
+                    Row {
+                        visible: modelData.running && tile.wsList.length > 0
                         anchors.bottom: parent.bottom
+                        anchors.bottomMargin: 1
                         anchors.horizontalCenter: parent.horizontalCenter
-                        width: 4
-                        height: 2
-                        radius: 1
-                        color: modelData.focused ? Theme.accent : (modelData.running ? Theme.fg : "transparent")
+                        spacing: 3
+                        Repeater {
+                            model: Math.min(tile.wsList.length, 4)
+                            delegate: Rectangle {
+                                required property int index
+                                width: 5
+                                height: 5
+                                radius: 2.5
+                                readonly property int wsId: tile.wsList[index]
+                                color: wsId === tile.activeWs ? Theme.accent : Theme.fg
+                                opacity: wsId === tile.activeWs ? 1.0 : 0.55
+                            }
+                        }
                     }
                     MouseArea {
                         id: tileArea
