@@ -38,7 +38,9 @@ import {
   dockSignature,
   dockTooltip,
   focusAddress,
+  nextFocusOrder,
   parsePinned,
+  workspaceLabel,
 } from "../lib/dock.mjs"
 import { firstLine, loadFailure, resolveWallpaper, wallpaperFile } from "../lib/wallpaper.mjs"
 import { CONTROL, PROMPT, commandName, resolve, statusText, suggestFor } from "../lib/runner.mjs"
@@ -162,36 +164,53 @@ test("quickaction tiles read live toggles and mark DND unsupported", () => {
 
 // ── dock ────────────────────────────────────────────────────────────────────
 
-test("pointer and pinned files live under XDG data home", () => {
+const dockApps = [
+  { id: "firefox", name: "Firefox", icon: "firefox", startupClass: "Firefox" },
+  { id: "dolphin", name: "Dolphin", icon: "dolphin", startupClass: "dolphin" },
+]
+
+test("pointer file lives under XDG data home", () => {
   assert.equal(dockFile("/data", "/home/u"), "/data/cattinum/dock")
   assert.equal(dockFile("", "/home/u"), "/home/u/.local/share/cattinum/dock")
-  assert.equal(parsePinned("\n# comment\n firefox.desktop \nkitty\n"), "firefox.desktop")
-  assert.equal(parsePinned(""), "")
 })
 
-test("dock groups windows by app, pinned first, running by window id", () => {
+// ── pin model (A1) ───────────────────────────────────────────────────────────
+
+test("parsePinned returns the whole id list, not a single line to be read as characters", () => {
+  // The persisted file is one id per line (what tools/dock.sh writes); the parser
+  // and dockEntries must agree it is a list.
+  assert.deepEqual(parsePinned("\n# comment\n firefox.desktop \nkitty\n"), ["firefox.desktop", "kitty"])
+  assert.deepEqual(parsePinned(""), [])            // empty configuration
+  assert.deepEqual(parsePinned("# only comments\n\n"), []) // blank and comment lines
+  assert.deepEqual(parsePinned("firefox"), ["firefox"]) // one valid pin
+  assert.deepEqual(parsePinned("a\nb\na"), ["a", "b", "a"]) // duplicates survive parse, collapse later
+})
+
+test("dock groups windows by app, pinned first in file order, running by discovery id", () => {
   const windows = [
-    { id: 2, class: "Firefox", address: "0x2" },
-    { id: 1, class: "Firefox", address: "0x1" },
-    { id: 3, class: "XTerm", address: "0x3" },
+    { id: 2, class: "Firefox", address: "0x2", workspaceId: 1 },
+    { id: 1, class: "Firefox", address: "0x1", workspaceId: 1 },
+    { id: 3, class: "XTerm", address: "0x3", workspaceId: 2 },
   ]
-  const apps = [
-    { id: "firefox", name: "Firefox", icon: "firefox", startupClass: "Firefox" },
-    { id: "dolphin", name: "Dolphin", icon: "dolphin", startupClass: "dolphin" },
-  ]
-  const entries = dockEntries(windows, ["firefox", "dolphin"], apps, "0x2")
+  const entries = dockEntries(windows, ["firefox", "dolphin"], dockApps, { focused: "0x2" })
   assert.equal(entries.length, 3)
   assert.equal(entries[0].key, "app:firefox")
-  assert.equal(entries[0].pinned, true)
+  assert.equal(entries[0].pinned, true) // a running pinned app is one cell, not two
   assert.deepEqual(entries[0].addresses, ["0x1", "0x2"])
+  assert.equal(entries[0].windowCount, 2)
   assert.equal(entries[0].focused, true)
-  assert.equal(dockTooltip(entries[0]), "Firefox · 2 windows")
+  assert.equal(dockTooltip(entries[0]), "Firefox · 2 windows · on 1")
   assert.equal(entries[1].key, "pinned:dolphin")
   assert.equal(entries[1].running, false)
   assert.equal(dockTooltip(entries[1]), "Dolphin · pinned, not running")
-  assert.equal(entries[2].key, "class:xterm")
+  assert.equal(entries[2].key, "class:xterm") // running, unpinned → after the pinned block
   assert.equal(entries[2].focused, false)
-  assert.equal(focusAddress(entries[0]), "0x2")
+  assert.equal(focusAddress(entries[0]), "0x2") // no history yet → last discovered
+})
+
+test("pinned cells keep the file order, not alphabetical key order", () => {
+  const entries = dockEntries([], ["zed", "alpha", "mid"], [], {})
+  assert.deepEqual(entries.map(e => e.key), ["pinned:zed", "pinned:alpha", "pinned:mid"])
 })
 
 test("a window matching no desktop entry still gets a class-keyed cell", () => {
@@ -202,14 +221,180 @@ test("a window matching no desktop entry still gets a class-keyed cell", () => {
   assert.equal(dockTooltip(entries[0]), "weird · 1 window")
 })
 
-test("dock signature changes on focus but not on a tooltip alone", () => {
-  const base = [
-    { key: "a", name: "A", pinned: false, running: true, focused: false, icon: "", addresses: ["0x1"] },
-  ]
-  const focused = [{ ...base[0], focused: true }]
-  assert.equal(dockSignature(base), dockSignature(base.map(e => ({ ...e }))))
-  assert.notEqual(dockSignature(base), dockSignature(focused))
+test("a pinned id with no desktop entry is a single letter tile, duplicates collapse", () => {
+  const entries = dockEntries([], ["ghostapp", "GhostApp.desktop", "firefox"], dockApps, {})
+  // "ghostapp" and "GhostApp.desktop" are the same base key → one tile.
+  const ghost = entries.filter(e => e.key === "pinned:ghostapp")
+  assert.equal(ghost.length, 1)
+  assert.equal(ghost[0].icon, "")
+  assert.equal(ghost[0].running, false)
+  // firefox is pinned but not running → its own pinned tile, after ghost (file order).
+  assert.deepEqual(entries.map(e => e.key), ["pinned:ghostapp", "pinned:firefox"])
 })
+
+// ── focus history (A2) ───────────────────────────────────────────────────────
+
+test("nextFocusOrder folds focus into a bounded MRU and drops dead addresses", () => {
+  const live = ["0x1", "0x2", "0x3"]
+  // A window is discovered before it is focused: no focus event yet → empty history.
+  assert.deepEqual(nextFocusOrder([], "", live), [])
+  // Focus 0x2, then 0x3, then back to 0x1 — recency moves to the front.
+  let order = nextFocusOrder([], "0x2", live)
+  assert.deepEqual(order, ["0x2"])
+  order = nextFocusOrder(order, "0x3", live)
+  assert.deepEqual(order, ["0x3", "0x2"])
+  order = nextFocusOrder(order, "0x2", live) // refocus an older window
+  assert.deepEqual(order, ["0x2", "0x3"])
+  // Re-focusing the current front is a no-op (byte-identical, so a poll does not churn).
+  assert.deepEqual(nextFocusOrder(order, "0x2", live), order)
+  // A destroyed window leaves the history (bounded by live windows).
+  order = nextFocusOrder(order, "0x1", ["0x1", "0x3"])
+  assert.deepEqual(order, ["0x1", "0x3"])
+  // An unknown (never-live) address is ignored: history never points at a dead window.
+  assert.deepEqual(nextFocusOrder(order, "0xdead", ["0x1", "0x3"]), order)
+})
+
+test("the dock points at the most recently focused window, not the last discovered", () => {
+  const windows = [
+    { id: 1, class: "Firefox", address: "0x1", workspaceId: 1 },
+    { id: 2, class: "Firefox", address: "0x2", workspaceId: 1 },
+  ]
+  // Discovery made 0x2 last, but the user is focused on 0x1 → focus and close target 0x1.
+  const entries = dockEntries(windows, [], dockApps, { focused: "0x1", focusOrder: ["0x1", "0x2"] })
+  assert.equal(entries[0].current, "0x1")
+  assert.equal(focusAddress(entries[0]), "0x1")
+  // Switching focus between two windows of the same app re-points the cell.
+  const flipped = dockEntries(windows, [], dockApps, { focused: "0x2", focusOrder: ["0x2", "0x1"] })
+  assert.equal(focusAddress(flipped[0]), "0x2")
+})
+
+test("focus recency wins across applications and is stable when input order changes", () => {
+  const windows = [
+    { id: 1, class: "Firefox", address: "0x1", workspaceId: 1 },
+    { id: 2, class: "XTerm", address: "0x2", workspaceId: 1 },
+  ]
+  // Firefox focused most recently → its cell current is 0x1; xterm falls back to last seen.
+  const order = ["0x1", "0x2"]
+  const a = dockEntries(windows, [], [], { focusOrder: order })
+  assert.equal(a[0].current, "0x1")
+  assert.equal(a[1].current, "0x2")
+  // Reordering the compositor's window list does not change the resolved targets.
+  const b = dockEntries(windows.slice().reverse(), [], [], { focusOrder: order })
+  assert.deepEqual(
+    a.map(e => [e.key, e.current]),
+    b.map(e => [e.key, e.current]),
+  )
+})
+
+// ── workspace context (Phase C) ──────────────────────────────────────────────
+
+test("a cell reports the distinct workspaces its windows occupy", () => {
+  const windows = [
+    { id: 1, class: "Firefox", address: "0x1", workspaceId: 1 },
+    { id: 2, class: "Firefox", address: "0x2", workspaceId: 1 }, // same ws → deduped
+    { id: 3, class: "Firefox", address: "0x3", workspaceId: 4 }, // different ws
+  ]
+  const entries = dockEntries(windows, [], dockApps, { activeWorkspaceId: 4 })
+  assert.deepEqual(entries[0].workspaces, [1, 4]) // sorted, unique
+  assert.deepEqual(workspaceLabel(entries[0]), ["on 1, 4"][0])
+  assert.equal(dockTooltip(entries[0]), "Firefox · 3 windows · on 1, 4")
+})
+
+test("workspace ids follow the compositor, including negative special workspaces", () => {
+  const windows = [{ id: 1, class: "Firefox", address: "0x1", workspaceId: -99 }]
+  const entries = dockEntries(windows, [], dockApps, { activeWorkspaceId: -99 })
+  assert.deepEqual(entries[0].workspaces, [-99]) // a real id, not mistaken for "missing"
+})
+
+test("missing workspace metadata is honest, and a move changes the cell", () => {
+  const onWs1 = dockEntries([{ id: 1, class: "Firefox", address: "0x1", workspaceId: 1 }], [], dockApps, {})
+  assert.deepEqual(onWs1[0].workspaces, [1])
+  // The compositor has not reported a workspace yet → empty list, not a fabricated one.
+  const noWs = dockEntries([{ id: 1, class: "Firefox", address: "0x1", workspaceId: null }], [], dockApps, {})
+  assert.deepEqual(noWs[0].workspaces, [])
+  assert.equal(workspaceLabel(noWs[0]), "")
+  assert.equal(dockTooltip(noWs[0]), "Firefox · 1 window")
+  // After the window moves, a fresh build reflects the new workspace.
+  const moved = dockEntries([{ id: 1, class: "Firefox", address: "0x1", workspaceId: 3 }], [], dockApps, {})
+  assert.deepEqual(moved[0].workspaces, [3])
+})
+
+// ── model stability (signature) ──────────────────────────────────────────────
+
+test("dock signature changes on focus, count, current and workspace — but not a tooltip alone", () => {
+  const base = dockEntries(
+    [
+      { id: 1, class: "Firefox", address: "0x1", workspaceId: 1 },
+      { id: 2, class: "Firefox", address: "0x2", workspaceId: 1 },
+    ],
+    [],
+    dockApps,
+    { focused: "0x1", focusOrder: ["0x1", "0x2"], activeWorkspaceId: 1 },
+  )
+  // A no-op rebuild (same inputs) preserves the signature.
+  const same = dockEntries(
+    [
+      { id: 1, class: "Firefox", address: "0x1", workspaceId: 1 },
+      { id: 2, class: "Firefox", address: "0x2", workspaceId: 1 },
+    ],
+    [],
+    dockApps,
+    { focused: "0x1", focusOrder: ["0x1", "0x2"], activeWorkspaceId: 1 },
+  )
+  assert.equal(dockSignature(base), dockSignature(same))
+  assert.equal(dockSignature(base), dockSignature(base.map(e => ({ ...e }))))
+
+  // Focus moves to the other window → current changes → signature changes.
+  const refocus = dockEntries(
+    [
+      { id: 1, class: "Firefox", address: "0x1", workspaceId: 1 },
+      { id: 2, class: "Firefox", address: "0x2", workspaceId: 1 },
+    ],
+    [],
+    dockApps,
+    { focused: "0x2", focusOrder: ["0x2", "0x1"], activeWorkspaceId: 1 },
+  )
+  assert.notEqual(dockSignature(base), dockSignature(refocus))
+
+  // A window moves to another workspace → workspace indicator changes → rebuild.
+  const moved = dockEntries(
+    [
+      { id: 1, class: "Firefox", address: "0x1", workspaceId: 1 },
+      { id: 2, class: "Firefox", address: "0x2", workspaceId: 5 },
+    ],
+    [],
+    dockApps,
+    { focused: "0x1", focusOrder: ["0x1", "0x2"], activeWorkspaceId: 1 },
+  )
+  assert.notEqual(dockSignature(base), dockSignature(moved))
+
+  // A count change (one window closed) changes the signature.
+  const oneLeft = dockEntries([{ id: 1, class: "Firefox", address: "0x1", workspaceId: 1 }], [], dockApps, {})
+  assert.notEqual(dockSignature(base), dockSignature(oneLeft))
+})
+
+test("malformed and duplicate window records do not corrupt the model", () => {
+  const entries = dockEntries(
+    [
+      { id: 1, class: "Firefox", address: "0x1", workspaceId: 1 },
+      { id: 1, class: "Firefox", address: "0x1", workspaceId: 1 }, // exact duplicate row
+      { id: 2, class: null, address: null },                        // no address → unusable
+      null,                                                          // not even an object
+    ],
+    [],
+    dockApps,
+    {},
+  )
+  // The model builds from the one real window: the duplicate is counted once and the
+  // address-less / non-object rows are dropped, so focus/close never target an empty
+  // or invalid address.
+  assert.equal(entries.length, 1)
+  assert.equal(entries[0].key, "app:firefox")
+  assert.deepEqual(entries[0].addresses, ["0x1"])
+  assert.equal(entries[0].windowCount, 1)
+  assert.ok(entries.every(e => e.addresses.every(a => a && a.length > 0)))
+})
+
 
 // ── wallpaper ───────────────────────────────────────────────────────────────
 
