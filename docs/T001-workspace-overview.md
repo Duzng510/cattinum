@@ -76,6 +76,11 @@ Bằng chứng đã publish: `S1-T001-workspace-overview-ov-{closed,open,restore
 `commit 390cc9d-dirty` là đúng: `-dirty` đến từ sweep chưa commit của chủ repo nằm trong cùng cây làm
 việc, không phải từ harness — mọi dòng script liên quan tới cảnh overview đã ở `390cc9d`.
 
+Chạy lại cảnh này trên cây sweep (sau commit `781a8d6`) thì đỏ ở `restored != closed`, trong khi
+chính lệnh đó trên worktree sạch ở HEAD cho ra đúng các số trên (`restored==closed, reopen==open`,
+exit 0). Hai cây chỉ khác nhau ở sweep chưa commit, nên vệt lạ sau khi đóng panel đến từ work đang dở
+kia, không từ overview. Frame đã publish vẫn là của `390cc9d`.
+
 Hai dòng log từng chặn cảnh nền giờ nằm trong `LIB_PATTERN` **theo đúng message**, không theo họ
 `qt.` hay cả namespace:
 
@@ -111,9 +116,14 @@ pid để không rơi vào bẫy này; phần còn lại là work đang dở c�
 
 ## Task kế tiếp gợi ý
 
-- Cửa `qs ipc --any-display` của các mode sweep trong `tools/nested.sh` (52 chỗ) cần đổi sang
-  `nested_ipc` như cảnh overview: hiện tại mọi assert đi qua nó đều đúng trên một cánh cửa đóng, nên
-  các cảnh media/network/launcher/calendar/runner chưa thực sự đo gì. Đây là work đang dở của chủ repo
-  nên tôi để nguyên.
-- Action trên card: bấm card là focus workspace, bấm chip là focus window — cả hai đi qua
+- ~~Cửa `qs ipc --any-display`~~ đã sửa ở `781a8d6`: 52 chỗ trong `tools/nested.sh` đi qua
+  `nested_ipc` / `nested_ipc_bound` (địa chỉ theo pid run này ghi) và sáu handler mà harness đọc câu
+  trả lời khai báo `: string` — `qs ipc show` báo chúng là `: void` nên reply luôn rỗng. Đo lại live:
+  panel, launcher, calendar và cảnh hidden (10 panel, mỗi panel một open + một close, surfaces về 0,
+  0 dòng lỗi) in số thật.
+- Ba cảnh đỏ vì cửa vừa mở là câu hỏi UI thật, không phải harness: `runner` có frame prefix == frame
+  blocked (danh sách gợi ý không repaint khi input bị chặn), `quickactions` và `media` có
+  `restored != closed` (panel để lại vệt sau khi đóng). Cả ba cần task đọc lại state của panel, không
+  phải nới assert — harness đã tự nói "record as a Human-AC todo, do NOT publish a fake".
+- Action trên card overview: bấm card là focus workspace, bấm chip là focus window — cả hai đi qua
   `shell/lib/dispatch.mjs` như mọi action khác.
