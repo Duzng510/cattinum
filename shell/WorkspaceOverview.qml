@@ -143,29 +143,35 @@ PanelWindow {
             height: parent.height
             spacing: Theme.pad
 
-            Row {
+            // The hint sits on the right of the header line, so the header is a plain Item:
+            // a Row refuses left/right anchors on its children and silently stops laying out.
+            Item {
                 id: header
-                width: parent.width
-                spacing: Theme.pad
+                width: page.width
+                height: Math.max(headline.implicitHeight, hint.implicitHeight)
 
-                Text {
-                    id: headline
-                    text: "Workspace overview"
-                    color: Theme.fg
-                    font.family: Theme.fontFamily
-                    font.pixelSize: Theme.fontTitle
-                    font.bold: true
+                Row {
+                    spacing: Theme.pad
+
+                    Text {
+                        id: headline
+                        text: "Workspace overview"
+                        color: Theme.fg
+                        font.family: Theme.fontFamily
+                        font.pixelSize: Theme.fontTitle
+                        font.bold: true
+                    }
+                    Text {
+                        anchors.verticalCenter: headline.verticalCenter
+                        text: ov.model ? Pres.summaryText(ov.model) : ""
+                        color: Theme.muted
+                        font.family: Theme.fontFamily
+                        font.pixelSize: Theme.fontMeta
+                    }
                 }
                 Text {
-                    anchors.verticalCenter: headline.verticalCenter
-                    text: ov.model ? Pres.summaryText(ov.model) : ""
-                    color: Theme.muted
-                    font.family: Theme.fontFamily
-                    font.pixelSize: Theme.fontMeta
-                }
-                Text {
-                    anchors.right: parent.right
-                    anchors.verticalCenter: headline.verticalCenter
+                    id: hint
+                    anchors { right: parent.right; verticalCenter: parent.verticalCenter }
                     text: "Esc closes"
                     color: Theme.muted
                     font.family: Theme.fontFamily

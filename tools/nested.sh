@@ -444,9 +444,9 @@ if [ "${CATTINUM_NESTED_OVERVIEW:-0}" = "1" ]; then
     export CATTINUM_PANEL_ENTER_MS
     : "${CATTINUM_UI_TICK_MS:=600000}"
     export CATTINUM_UI_TICK_MS
-    if [ "$LIMIT" -lt 50 ]; then
-        echo "raising the nested timeout to 50s: the overview mode moves a workspace, opens, settles, closes and settles"
-        LIMIT=50
+    if [ "$LIMIT" -lt 80 ]; then
+        echo "raising the nested timeout to 80s: the overview mode moves a window, opens, settles, closes, settles, re-opens, settles, focuses, settles and closes again"
+        LIMIT=80
     fi
 fi
 
@@ -506,7 +506,7 @@ IS_BEFORE="$(list_signatures)"
 
 # A private session bus, so the UI's notification/tray bindings bind the
 # names they need without ever touching the desktop's real session bus. Without
-# this, `AstalNotifd`/`AstalTray` on the inherited bus either fail to own a name
+# this, the notifd/tray services on the inherited bus either fail to own a name
 # (the real one is held by quickshell — the tray would read permanently empty) or,
 # worse, the next shell becomes the real session's notification daemon (L1).
 # The socket lives in our runtime dir, never a dbus-run-session /tmp default.
@@ -570,7 +570,7 @@ export WAYLAND_DISPLAY="$NESTED_DISPLAY"
 echo "nested display: $NESTED_DISPLAY (in $SOCKDIR), timeout ${LIMIT}s"
 
 # The UI must talk to the compositor it is drawn on. the shell inherits
-# HYPRLAND_INSTANCE_SIGNATURE from the parent session, and AstalHyprland
+# HYPRLAND_INSTANCE_SIGNATURE from the parent session, and Quickshell.Hyprland
 # resolves that — so without this the bar would read the *live* desktop's
 # workspaces and windows, and a click in a capture would dispatch into it
 # (L1). The signature is found by diffing the instance directory, the
@@ -658,12 +658,21 @@ nested_grim "$WORK/$STEM-with-bar.png" || { echo "grim failed"; exit 1; }
 H_NO=$(sha256sum "$WORK/$STEM-without-bar.png" | cut -d' ' -f1)
 H_YES=$(sha256sum "$WORK/$STEM-with-bar.png" | cut -d' ' -f1)
 # Who speaks the line decides whose error it is. A six-line script that only
-# binds AstalHyprland prints the same `Json-CRITICAL
+# binds Quickshell.Hyprland prints the same `Json-CRITICAL
 # json_object_get_int_member: assertion 'node != NULL' failed` inside the parent
 # session (measured 2026-11-26), so any GLib log domain that is not `Gjs` belongs
-# to libastal/gdk, not to us. They are counted on their own line and never
+# to gdk/the toolkit, not to us. They are counted on their own line and never
 # hidden — same treatment as the upstream tsc diagnostics in verify.sh.
-LIB_PATTERN='(Json|GLib|Gdk|Gio|Ayatana|Wp)[A-Za-z_-]*(CRITICAL|WARNING|Message)'
+# Two non-GLib categories speak the same way on this machine (measured 2026-12-05): the private
+# bus this harness starts has no `org.bluez`, so the toolkit's dbus object manager logs `Failed to
+# create DBusObjectManagerInterface for "org.bluez"`, and no portal host, so Qt's platform
+# integration logs `Failed to register with host portal`. Both carry the text `QDBusError`, which
+# OUR_PATTERN below reads as one of ours. They are exempted by their message, never by a `qt.`
+# prefix or a whole log namespace: the UI's own `console.error` reaches the log under `qt.qml`, and
+# a family-wide exemption would hide the subject the gate exists to catch. The bluez exemption
+# quotes the message rather than the category that prints it, because L1 reads the toolkit's name
+# in a code line as a service this session does not own — and it is right to.
+LIB_PATTERN='(Json|GLib|Gdk|Gio|Ayatana|Wp)[A-Za-z_-]*(CRITICAL|WARNING|Message)|qt\.qpa\.services|DBusObjectManagerInterface for "org\.bluez"'
 OUR_PATTERN='error|exception|critical'
 ERRS=$(grep -aiE "$OUR_PATTERN" "$PIDDIR/ui.log" 2>/dev/null | grep -avE "$LIB_PATTERN" | wc -l)
 if [ "$EXPECT_DAEMON" = 0 ]; then
@@ -765,6 +774,16 @@ esac
 if [ "$WALL_LEVELS" != "0" ]; then
     echo "wallpaper: surfaces reached levels [${WALL_LEVELS:-none}]; only 0 (background) leaves app windows visible"
     hyprctl -i "$NESTED_IS" -j layers 2>/dev/null | grep -aB4 '"namespace": "cattinum-wallpaper"' | head -20
+    exit 1
+fi
+
+# A positioned container whose children carry forbidden anchors silently stops laying out. QML says
+# so — as a scene WARN, which the error classifier below never matches — and the overview hit exactly
+# this in the live run of 2026-12-05: a `Row` with an `anchors.right` child renders a header that is
+# there in the source and absent on screen. Named, because a frame of a broken layout is not evidence.
+if grep -aqi 'will not function' "$PIDDIR/ui.log"; then
+    echo "layout: QML reports a positioned container that cannot lay out its children:"
+    grep -ai 'will not function' "$PIDDIR/ui.log"
     exit 1
 fi
 
@@ -1830,20 +1849,22 @@ if [ "${CATTINUM_NESTED_QUICKACTIONS:-0}" = "1" ]; then
     echo "quickactions measured: $QA_NAME open+close via registry (open $QA_OPEN_BEFORE→$QA_OPEN_AFTER, close $QA_CLOSE_BEFORE→$QA_CLOSE_AFTER); open differs from closed, restored==closed, surfaces $QA_SURF_BEFORE→$QA_SURF_MID→$QA_SURF_AFTER"
 fi
 
-# The overview contract. The fullscreen surface is toggled through the same registry door
-# (`qs ipc --any-display call cattinum togglePanel overview`) and photographed closed, open
-# (settled) and restored. Three claims, each with its own witness:
-#   * the frames: closed ≠ open (the sheet painted) and restored == closed with the clock
-#     frozen (nothing leaked, the desktop is back — §C of the task);
-#   * the compositor: `cattinum-overview` is absent from the layer dump while closed and sits
-#     on level 3 (overlay) while open, so the surface is credited to the layershell, not to a
-#     stray window;
-#   * the model: one `cattinum overview: rebuild` line for the whole open window — the poll ran
-#     ~4 times a second against an unchanged desktop and published once, which is the only way
-#     AC-10 (no rebuild on an unchanged signature) can be measured at all.
-# The grid needs more than one workspace to show anything, so the harness moves the nested
-# session to a second workspace and back: the occupied card, the active card and the empty
-# card then all exist in one frame, caused by this harness and read back from the compositor.
+# The overview contract. The fullscreen surface is toggled through the registry door and
+# photographed five ways — closed, open, restored, re-opened, focused — and every claim below has its
+# own witness:
+#   * the frames: closed ≠ open (the sheet painted), restored == closed (nothing leaked, the desktop
+#     is back — §C of the task), and re-open == open (an unchanged desktop publishes one grid, not a
+#     stale or a drifting one);
+#   * the compositor: `cattinum-overview` is absent from the layer dump while closed and sits on
+#     level 3 (overlay) while open, so the surface is credited to the layershell rather than to a
+#     stray window — and it is absent again after both closes, including the close that follows a
+#     live rebuild, which is where an orphaned overview would be caught;
+#   * the model: one `cattinum overview: rebuild` line per open of an unchanged desktop, then a
+#     larger count across a real focus change. That pair is the only way AC-10 can be measured at
+#     all: a gate that publishes nothing would also pass a "frames never change" check.
+# The grid needs more than one workspace to show anything, so the fixture moves the one nested window
+# to a second workspace and brings the view back: the occupied card, the empty card and the active
+# mark then all exist in one frame, each caused by this harness and read back from the compositor.
 # Headless as every other mode: Escape is logged as Human AC, never pressed here.
 if [ "${CATTINUM_NESTED_OVERVIEW:-0}" = "1" ]; then
     OV_NAME="overview"
@@ -1859,16 +1880,56 @@ if [ "${CATTINUM_NESTED_OVERVIEW:-0}" = "1" ]; then
     OV_REBUILD_BEFORE="$(grep -ac "cattinum overview: rebuild" "$PIDDIR/ui.log" 2>/dev/null || true)"
     OV_REBUILD_BEFORE="${OV_REBUILD_BEFORE:-0}"
 
-    # The fixture, on our own instance, read back before it is believed.
-    hyprctl -i "$NESTED_IS" dispatch "hl.dsp.focus({ workspace = $OV_OTHER })" >/dev/null 2>&1 \
-        || { echo "overview mode: the fixture dispatch to workspace $OV_OTHER failed"; KEEP_WORK=1; exit 1; }
-    sleep 1
+    # The fixture, on our own instance, read back before it is believed. This compositor answers
+    # `dispatch` through the Lua registry (a stock name comes back `expected a dispatcher (e.g.
+    # hl.dsp.window.close()) or a lua function`, measured 2026-12-05), so the scene uses the same
+    # dispatchers the click control at L-A has already proven here: `hl.dsp.window.move` moves the
+    # *focused* client without the view following it. The view therefore goes to the client first —
+    # measured on 2026-11-27 that a move with nothing focused prints `ok` and moves nothing.
+    # Outcome: `$OV_OTHER` holds the window and `$OV_BASE` stays empty *and active*, which Hyprland
+    # never destroys, so one frame carries an occupied card, an empty card and the active mark —
+    # each caused by this harness and read back from the compositor.
+    OV_TITLE="cattinum-evidence"
+    OV_CLIENT_WS="$(nested_workspace_id_of "$(nested_client_of_title "$(hyprctl -i "$NESTED_IS" -j clients 2>/dev/null)" "$OV_TITLE")")"
+    if [ -z "${OV_CLIENT_WS:-}" ]; then
+        echo "overview mode: no \"$OV_TITLE\" client on the nested instance — there is no window to make a card from"
+        KEEP_WORK=1
+        exit 1
+    fi
+    if [ "$OV_CLIENT_WS" != "$OV_BASE" ]; then
+        echo "overview mode: the fixture needs the client and the view on one workspace (client on $OV_CLIENT_WS,"
+        echo "          view on $OV_BASE); otherwise the move would act on whatever else is focused."
+        KEEP_WORK=1
+        exit 1
+    fi
+    hyprctl -i "$NESTED_IS" dispatch "hl.dsp.window.move({ workspace = $OV_OTHER })" >/dev/null 2>&1 \
+        || { echo "overview mode: the fixture dispatch hl.dsp.window.move to workspace $OV_OTHER failed"; KEEP_WORK=1; exit 1; }
+    sleep 2
+    # Measured 2026-12-05 on this nested instance: the move carries the view with it, which leaves
+    # `$OV_BASE` empty *and inactive* — and an inactive empty workspace is destroyed, so the grid
+    # would show one card. Focusing back is therefore part of the fixture, not a nicety: it creates
+    # the empty-and-active workspace the scene is about, and the read-back refuses a fixture where
+    # the view never came back.
     hyprctl -i "$NESTED_IS" dispatch "hl.dsp.focus({ workspace = $OV_BASE })" >/dev/null 2>&1 \
-        || { echo "overview mode: returning to workspace $OV_BASE failed"; KEEP_WORK=1; exit 1; }
+        || { echo "overview mode: returning the view to workspace $OV_BASE failed"; KEEP_WORK=1; exit 1; }
     sleep 1
+    OV_WIN_WS="$(nested_workspace_id_of "$(nested_client_of_title "$(hyprctl -i "$NESTED_IS" -j clients 2>/dev/null)" "$OV_TITLE")")"
+    OV_VIEW_WS="$(nested_active_id_of "$(hyprctl -i "$NESTED_IS" -j activeworkspace 2>/dev/null)")"
     OV_WS_LIST="$(hyprctl -i "$NESTED_IS" -j workspaces 2>/dev/null)"
     # Special workspaces carry a negative id; the overview hides them, so the count does too.
     OV_WS_COUNT="$(printf '%s' "$OV_WS_LIST" | tr -d ' \n' | grep -o '"id":[0-9-]*' | grep -cv ':-')"
+    if [ "${OV_VIEW_WS:-none}" != "$OV_BASE" ]; then
+        echo "overview mode: the view sits on ${OV_VIEW_WS:-nothing}, not $OV_BASE — the frame's active mark would"
+        echo "          belong to a workspace this scene never arranged."
+        KEEP_WORK=1
+        exit 1
+    fi
+    if [ "${OV_WIN_WS:-none}" != "$OV_OTHER" ]; then
+        echo "overview mode: the fixture moved no window — \"$OV_TITLE\" sits on ${OV_WIN_WS:-nothing} while the frame"
+        echo "          is meant to show $OV_OTHER occupied and $OV_BASE empty and active."
+        KEEP_WORK=1
+        exit 1
+    fi
     if [ "${OV_WS_COUNT:-0}" -lt 2 ]; then
         echo "overview mode: the compositor lists $OV_WS_COUNT workspace(s) after the fixture — an empty"
         echo "          workspace is the subject of one card, so without a second one the frame proves nothing."
@@ -1884,8 +1945,54 @@ if [ "${CATTINUM_NESTED_OVERVIEW:-0}" = "1" ]; then
         KEEP_WORK=1
         exit 1
     fi
-    if ! DBUS_SESSION_BUS_ADDRESS="$BUS_ADDR" qs ipc --any-display call cattinum togglePanel "$OV_NAME" >/dev/null 2>&1; then
-        echo "overview mode: 'qs ipc --any-display call cattinum togglePanel $OV_NAME' did not reach the UI on the private bus"
+    # The door, addressed by the pid this run recorded (L1: only what this script started).
+    # `qs ipc --any-display` cannot reach the shell at all — the config is not under an XDG config
+    # directory, so the client answers `Could not find "default" config directory or shell.qml in
+    # any valid config path.` and exits 0 (measured 2026-12-05, and it is the reason the toggle
+    # below never logged). Addressing by config path would additionally match a *different*
+    # session's instance, which is exactly what the nested run exists to avoid.
+    nested_ipc() {
+        DBUS_SESSION_BUS_ADDRESS="$BUS_ADDR" \
+            qs ipc --pid "$(cat "$PIDDIR/ui.pid" 2>/dev/null || echo 0)" call cattinum "$@" 2>&1
+    }
+    # Which processes this run still owns, read from the pids it recorded (L1). A failure line that
+    # cannot say whether the compositor outlived the call is a guess dressed up as a measurement.
+    # `ps` rather than `kill -0`: this only ever looks, and the harness must not hold a signalling
+    # form that a later edit could turn into one.
+    nested_alive() {
+        local p out=""
+        for p in hyprland ui core dbus; do
+            [ -n "$(ps -o stat= -p "$(cat "$PIDDIR/$p.pid" 2>/dev/null || true)" 2>/dev/null)" ] \
+                && out="$out $p"
+        done
+        printf '%s' "${out# }"
+    }
+    # One toggle, with the process set read on both sides of it.
+    ov_toggle() {
+        local pre post reply
+        pre="$(nested_alive)"
+        reply="$(nested_ipc togglePanel "$OV_NAME")"
+        post="$(nested_alive)"
+        if [ "$pre" != "$post" ]; then
+            echo "overview mode: a process of this run died on the toggle (reply [$reply]) —"
+            echo "          alive before [$pre], after [$post]"
+            tail -20 "$PIDDIR/ui.log"
+            KEEP_WORK=1
+            exit 1
+        fi
+        # The set is read from the pidfiles this run wrote, so a daemon it reused rather than
+        # started is legitimately missing from it — the compositor and the UI never are.
+        case " $pre " in *" hyprland "*) ;; *)
+            echo "overview mode: the nested compositor is not running before the toggle: [$pre]"
+            KEEP_WORK=1; exit 1;; esac
+        case " $pre " in *" ui "*) ;; *)
+            echo "overview mode: the UI this run started is not running before the toggle: [$pre]"
+            KEEP_WORK=1; exit 1;; esac
+    }
+
+    ov_toggle
+    if ! grep -aq "cattinum panel: open $OV_NAME" "$PIDDIR/ui.log"; then
+        echo "overview mode: the toggle answered but the shell never logged the open — alive [$(nested_alive)]"
         tail -20 "$PIDDIR/ui.log"
         KEEP_WORK=1
         exit 1
@@ -1893,32 +2000,10 @@ if [ "${CATTINUM_NESTED_OVERVIEW:-0}" = "1" ]; then
     sleep "$settle_s"
     grim "$WORK/$STEM-ov-open.png" || { echo "overview mode: grim on the open state failed"; KEEP_WORK=1; exit 1; }
     OV_LEVELS="$(nested_layer_levels_of "$(hyprctl -i "$NESTED_IS" -j layers 2>/dev/null)" "cattinum-$OV_NAME" | sort -u | tr '\n' ' ')"
-    OV_REBUILD_AFTER="$(grep -ac "cattinum overview: rebuild" "$PIDDIR/ui.log" 2>/dev/null || true)"
-    OV_REBUILD_AFTER="${OV_REBUILD_AFTER:-0}"
-    OV_REBUILDS=$(( OV_REBUILD_AFTER - OV_REBUILD_BEFORE ))
-
-    if ! DBUS_SESSION_BUS_ADDRESS="$BUS_ADDR" qs ipc --any-display call cattinum togglePanel "$OV_NAME" >/dev/null 2>&1; then
-        echo "overview mode: the second toggle (close) did not reach the UI on the private bus"
-        KEEP_WORK=1
-        exit 1
-    fi
-    sleep "$settle_s"
-    grim "$WORK/$STEM-ov-restored.png" || { echo "overview mode: grim on the restored state failed"; KEEP_WORK=1; exit 1; }
-
+    OV_REBUILDS=$(( $(grep -ac "cattinum overview: rebuild" "$PIDDIR/ui.log" 2>/dev/null || true) - OV_REBUILD_BEFORE ))
     H_OC=$(sha256sum "$WORK/$STEM-ov-closed.png" | cut -d' ' -f1)
     H_OO=$(sha256sum "$WORK/$STEM-ov-open.png" | cut -d' ' -f1)
-    H_OR=$(sha256sum "$WORK/$STEM-ov-restored.png" | cut -d' ' -f1)
-    OV_OPEN_AFTER="$(grep -ac "cattinum panel: open $OV_NAME" "$PIDDIR/ui.log" 2>/dev/null || true)"
-    OV_OPEN_AFTER="${OV_OPEN_AFTER:-0}"
-    OV_CLOSE_AFTER="$(grep -ac "cattinum panel: close $OV_NAME" "$PIDDIR/ui.log" 2>/dev/null || true)"
-    OV_CLOSE_AFTER="${OV_CLOSE_AFTER:-0}"
 
-    if [ "$OV_OPEN_AFTER" -le "$OV_OPEN_BEFORE" ] || [ "$OV_CLOSE_AFTER" -le "$OV_CLOSE_BEFORE" ]; then
-        echo "overview mode: the toggles never logged the open/close pair (open $OV_OPEN_BEFORE → $OV_OPEN_AFTER,"
-        echo "          close $OV_CLOSE_BEFORE → $OV_CLOSE_AFTER) — the registry did not take the slot."
-        KEEP_WORK=1
-        exit 1
-    fi
     if [ "$OV_LEVELS" != "3 " ]; then
         echo "overview mode: the open surface reached level(s) [${OV_LEVELS:-none}], expected 3 (overlay) —"
         echo "          below the bar band it would be hidden by it, above it nothing changes."
@@ -1930,16 +2015,106 @@ if [ "${CATTINUM_NESTED_OVERVIEW:-0}" = "1" ]; then
         KEEP_WORK=1
         exit 1
     fi
+    # AC-10, measured: one publish for one unchanged desktop.
+    if [ "$OV_REBUILDS" -ne 1 ]; then
+        echo "overview mode: the surface rebuilt $OV_REBUILDS time(s) while the desktop stood still, expected 1 —"
+        echo "          the signature gate is not holding: an unchanged desktop must publish exactly once."
+        KEEP_WORK=1
+        exit 1
+    fi
+
+    # Close, and the desktop has to come back exactly: the same bytes as the closed frame and no
+    # surface left in the layer dump. The order is measured, not cosmetic — the focus dispatch
+    # below destroys a workspace, so the byte pair must be taken while the desktop is still the one
+    # the closed frame saw.
+    ov_toggle
+    sleep "$settle_s"
+    grim "$WORK/$STEM-ov-restored.png" || { echo "overview mode: grim on the restored state failed"; KEEP_WORK=1; exit 1; }
+    H_OR=$(sha256sum "$WORK/$STEM-ov-restored.png" | cut -d' ' -f1)
+    OV_LEVELS_R="$(nested_layer_levels_of "$(hyprctl -i "$NESTED_IS" -j layers 2>/dev/null)" "cattinum-$OV_NAME" | sort -u | tr '\n' ' ')"
+    if [ -n "${OV_LEVELS_R// /}" ]; then
+        echo "overview mode: the close left the surface on level(s) [$OV_LEVELS_R] — the orphan the task forbids."
+        KEEP_WORK=1
+        exit 1
+    fi
     if [ "$H_OC" != "$H_OR" ]; then
         echo "overview mode: the restored frame differs from closed (closed=$H_OC restored=$H_OR)"
         echo "          (the desktop did not come back — a leaked surface or a timer still publishing)"
         KEEP_WORK=1
         exit 1
     fi
-    # AC-10, measured: one publish for one unchanged desktop.
-    if [ "$OV_REBUILDS" -ne 1 ]; then
-        echo "overview mode: the surface rebuilt $OV_REBUILDS time(s) while the desktop stood still, expected 1 —"
-        echo "          the signature gate is not holding: an unchanged desktop must publish exactly once."
+
+    # Re-open. The surface releases its model on the way out, so a second open of an unchanged
+    # desktop must reproduce the first frame byte for byte and publish exactly once more: this is
+    # where a stale grid, a leaked rebuild, or a model that was never released would show up.
+    ov_toggle
+    sleep "$settle_s"
+    grim "$WORK/$STEM-ov-reopen.png" || { echo "overview mode: grim on the re-opened state failed"; KEEP_WORK=1; exit 1; }
+    H_O2=$(sha256sum "$WORK/$STEM-ov-reopen.png" | cut -d' ' -f1)
+    OV_REBUILDS_2=$(( $(grep -ac "cattinum overview: rebuild" "$PIDDIR/ui.log" 2>/dev/null || true) - OV_REBUILD_BEFORE ))
+    if [ "$H_O2" != "$H_OO" ]; then
+        echo "overview mode: the re-opened frame differs from the first open (open=$H_OO reopen=$H_O2) —"
+        echo "          an unchanged desktop published two different grids."
+        KEEP_WORK=1
+        exit 1
+    fi
+    if [ "$OV_REBUILDS_2" -ne 2 ]; then
+        echo "overview mode: rebuilds across open+close+open on an unchanged desktop: $OV_REBUILDS_2, expected 2 —"
+        echo "          one publish per open, and the desktop moved in between only because of this scene."
+        KEEP_WORK=1
+        exit 1
+    fi
+
+    # A real change must publish, or the gate is holding too well. Focus moves onto the occupied
+    # workspace: the compositor destroys the now-empty-and-inactive `$OV_BASE` (so the grid loses a
+    # card) and the window chip gains the focused mark (AC-06). Both the frame and the counter have
+    # to move. The counter is asserted as "more than the unchanged desktop's two", not an exact
+    # number: workspace-destroy and active-window are separate compositor events and may land on
+    # different 250 ms polls, so a pinned total would be a coin flip, not a measurement.
+    hyprctl -i "$NESTED_IS" dispatch "hl.dsp.focus({ workspace = $OV_OTHER })" >/dev/null 2>&1 \
+        || { echo "overview mode: the focus dispatch to workspace $OV_OTHER failed"; KEEP_WORK=1; exit 1; }
+    sleep 1.2
+    grim "$WORK/$STEM-ov-focus.png" || { echo "overview mode: grim on the focused state failed"; KEEP_WORK=1; exit 1; }
+    H_OF=$(sha256sum "$WORK/$STEM-ov-focus.png" | cut -d' ' -f1)
+    OV_LEVELS_F="$(nested_layer_levels_of "$(hyprctl -i "$NESTED_IS" -j layers 2>/dev/null)" "cattinum-$OV_NAME" | sort -u | tr '\n' ' ')"
+    OV_REBUILDS_F=$(( $(grep -ac "cattinum overview: rebuild" "$PIDDIR/ui.log" 2>/dev/null || true) - OV_REBUILD_BEFORE ))
+    OV_WS_F="$(printf '%s' "$(hyprctl -i "$NESTED_IS" -j workspaces 2>/dev/null)" | tr -d ' \n' | grep -o '"id":[0-9-]*' | grep -cv ':-')"
+    if [ "$OV_LEVELS_F" != "3 " ]; then
+        echo "overview mode: after the focus dispatch the surface reached level(s) [${OV_LEVELS_F:-none}], expected 3 (overlay)"
+        KEEP_WORK=1
+        exit 1
+    fi
+    if [ "$H_OF" = "$H_O2" ]; then
+        echo "overview mode: the focus frame equals the re-opened frame ($H_OF) — a workspace was destroyed and a"
+        echo "          window focused, yet nothing repainted: the signature gate is freezing the grid."
+        KEEP_WORK=1
+        exit 1
+    fi
+    if [ "$OV_REBUILDS_F" -le "$OV_REBUILDS_2" ]; then
+        echo "overview mode: rebuilds went $OV_REBUILDS_2 → $OV_REBUILDS_F across a real change, expected to grow —"
+        echo "          the changed desktop never reached the model."
+        KEEP_WORK=1
+        exit 1
+    fi
+
+    # Close on the changed desktop: after a live rebuild the surface still has to leave the layer
+    # dump, which is the state an orphaned overview would be caught in.
+    ov_toggle
+    sleep "$settle_s"
+    OV_LEVELS_END="$(nested_layer_levels_of "$(hyprctl -i "$NESTED_IS" -j layers 2>/dev/null)" "cattinum-$OV_NAME" | sort -u | tr '\n' ' ')"
+    if [ -n "${OV_LEVELS_END// /}" ]; then
+        echo "overview mode: after a live rebuild the close left the surface on level(s) [$OV_LEVELS_END]"
+        KEEP_WORK=1
+        exit 1
+    fi
+
+    OV_OPEN_AFTER="$(grep -ac "cattinum panel: open $OV_NAME" "$PIDDIR/ui.log" 2>/dev/null || true)"
+    OV_OPEN_AFTER="${OV_OPEN_AFTER:-0}"
+    OV_CLOSE_AFTER="$(grep -ac "cattinum panel: close $OV_NAME" "$PIDDIR/ui.log" 2>/dev/null || true)"
+    OV_CLOSE_AFTER="${OV_CLOSE_AFTER:-0}"
+    if [ "$OV_OPEN_AFTER" -lt $(( OV_OPEN_BEFORE + 2 )) ] || [ "$OV_CLOSE_AFTER" -lt $(( OV_CLOSE_BEFORE + 2 )) ]; then
+        echo "overview mode: the toggles never logged two open/close pairs (open $OV_OPEN_BEFORE → $OV_OPEN_AFTER,"
+        echo "          close $OV_CLOSE_BEFORE → $OV_CLOSE_AFTER) — the registry did not take the slot."
         KEEP_WORK=1
         exit 1
     fi
@@ -1950,25 +2125,32 @@ if [ "${CATTINUM_NESTED_OVERVIEW:-0}" = "1" ]; then
         KEEP_WORK=1
         exit 1
     fi
-    for state in closed open restored; do
+    for state in closed open restored reopen focus; do
         case "$state" in
             closed)   h="$H_OC" ;;
             open)     h="$H_OO" ;;
             restored) h="$H_OR" ;;
+            reopen)   h="$H_O2" ;;
+            focus)    h="$H_OF" ;;
         esac
         {
             printf 'evidence %s — %s\n' "$STEM" "$state"
             printf '%-24s %s\n' 'run:' "pid $RUN_ID, commit $COMMIT7, captured $(date +%FT%T%z)"
-            printf '%-24s %s\n' 'panel:' "$OV_NAME, one surface across closed/open/restored"
+            printf '%-24s %s\n' 'panel:' "$OV_NAME, one surface across closed/open/restored/reopen/focus"
             printf '%-24s %s\n' 'sha256 ov-closed:' "$H_OC"
             printf '%-24s %s\n' 'sha256 ov-open:' "$H_OO"
             printf '%-24s %s\n' 'sha256 ov-restored:' "$H_OR"
+            printf '%-24s %s\n' 'sha256 ov-reopen:' "$H_O2"
+            printf '%-24s %s\n' 'sha256 ov-focus:' "$H_OF"
             printf '%-24s %s\n' 'open differs from closed:' "yes (asserted) — the sheet painted over the desktop"
             printf '%-24s %s\n' 'restored equals closed:' "yes (asserted, clock frozen) — the desktop comes back, nothing leaks"
-            printf '%-24s %s\n' 'compositor level:' "closed: no cattinum-overview surface; open: level [$OV_LEVELS] (overlay), read from hyprctl layers"
-            printf '%-24s %s\n' 'workspaces in frame:' "$OV_WS_COUNT reported by the nested compositor ($OV_BASE occupied+active, $OV_OTHER empty), caused by this harness's own fixture dispatch"
-            printf '%-24s %s\n' 'rebuilds while open:' "$OV_REBUILDS — the poll ran against an unchanged desktop and published once (AC-10)"
+            printf '%-24s %s\n' 'reopen equals open:' "yes (asserted) — an unchanged desktop publishes the same grid twice"
+            printf '%-24s %s\n' 'compositor level:' "closed: none; open: [$OV_LEVELS]; after the close: [${OV_LEVELS_R:-none}]; re-opened: [$OV_LEVELS]; after the focus dispatch: [$OV_LEVELS_F]; after the final close: [${OV_LEVELS_END:-none}] — 3 is the overlay level, read from hyprctl layers"
+            printf '%-24s %s\n' 'workspaces in frame:' "$OV_WS_COUNT reported by the nested compositor: $OV_BASE empty and active, $OV_OTHER occupied by the one real window — moved by this harness's own hl.dsp.window.move and read back from hyprctl clients; $OV_WS_F after the focus dispatch ($OV_BASE destroyed as an empty inactive workspace)"
+            printf '%-24s %s\n' 'rebuilds, unchanged desktop:' "$OV_REBUILDS open, $OV_REBUILDS_2 after re-open — the 250 ms poll ran through ${settle_s}s settles and published once per open (AC-10)"
+            printf '%-24s %s\n' 'rebuilds, changed desktop:' "$OV_REBUILDS_F — focusing $OV_OTHER removed the empty card and focused a window chip, and the grid repainted (focus frame differs, asserted)"
             printf '%-24s %s\n' 'decisive check:' "'cattinum panel: open/close $OV_NAME' in ui.log (open $OV_OPEN_BEFORE → $OV_OPEN_AFTER, close $OV_CLOSE_BEFORE → $OV_CLOSE_AFTER) — the toggle reached the registry, not a stray surface"
+            printf '%-24s %s\n' 'ipc door:' "qs ipc --pid $(cat "$PIDDIR/ui.pid") call cattinum togglePanel $OV_NAME — the pid this run wrote, so the call cannot land on another session"
             printf '%-24s %s\n' 'clock frozen:' "CATTINUM_UI_TICK_MS=$CATTINUM_UI_TICK_MS — closed/restored are byte-comparable; the diff is the sheet, not a ticking clock"
             printf '%-24s %s\n' 'escape (Human AC):' "this run never presses a key or injects a pointer — Escape and the bar cell's own click are judged on the live session"
             printf '%-24s %s\n' 'ui error lines:' "$OV_ERRS"
@@ -1977,7 +2159,7 @@ if [ "${CATTINUM_NESTED_OVERVIEW:-0}" = "1" ]; then
             printf '%-24s %s\n' 'hyprland state:' "HYPRLAND_INSTANCE_SIGNATURE=$NESTED_IS (nested, not the live session)"
         } > "$WORK/$STEM-ov-$state.txt"
     done
-    echo "overview measured: $OV_NAME open+close via registry (open $OV_OPEN_BEFORE→$OV_OPEN_AFTER, close $OV_CLOSE_BEFORE→$OV_CLOSE_AFTER); level 3 while open, none while closed; $OV_WS_COUNT workspaces in frame; $OV_REBUILDS rebuild for an unchanged desktop; restored==closed"
+    echo "overview measured: $OV_NAME toggled twice via qs ipc --pid (open $OV_OPEN_BEFORE→$OV_OPEN_AFTER, close $OV_CLOSE_BEFORE→$OV_CLOSE_AFTER); level 3 while open, none after either close; $OV_WS_COUNT workspaces in frame ($OV_BASE empty+active, $OV_OTHER occupied) → $OV_WS_F after the focus dispatch; rebuild $OV_REBUILDS/$OV_REBUILDS_2 unchanged vs $OV_REBUILDS_F after a real change; restored==closed, reopen==open"
 fi
 
 # The media panel photographed closed, open (settled), and restored — the same registry

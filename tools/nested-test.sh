@@ -599,7 +599,13 @@ check_rc "the hermetic bus config still lets our own clients own names" 0 "$?"
 # and the two toggles of the overview mode (the `toggle overview` open and the `toggle overview`
 # close — the scene's workspace focus and layer reads go through hyprctl/hl.dsp, not the bus),
 # so the count moved 47 → 49.
-check "the private bus address is exported to every client this run starts" 49 \
+# and the overview scene's four toggles now share one `nested_ipc` helper, so the literal appears
+# once instead of twice: the count moved 49 → 48. The helper addresses the UI by the pid this run
+# recorded, because `qs ipc --any-display` cannot resolve a config that is not under an XDG config
+# directory — measured 2026-12-05, it answers `Could not find "default" config directory or
+# shell.qml in any valid config path.` and still exits 0, so a scene using it fails on a missing
+# log line rather than on the door.
+check "the private bus address is exported to every client this run starts" 48 \
     "$(grep -Fc 'DBUS_SESSION_BUS_ADDRESS="$BUS_ADDR"' "$NS")"
 
 # The media panel mode. Static-source guards (the same instrument shape used for
@@ -643,10 +649,11 @@ check "the network mode quiesces the OSD pill before its byte comparisons" 0 \
 # The workspace overview mode. The same static-source guard shape: the mode keys on the
 # registered name `overview`, needs the compositor for its fixture and its level witness, and
 # refuses to publish unless the sheet painted (open ≠ closed), the desktop came back
-# (restored == closed), the surface sat on the overlay level while open and on no level while
-# closed, and the model published exactly once for an unchanged desktop. That last one is the
-# only machine witness AC-10 (the signature gate) can have: a mode that dropped it would let a
-# rebuilding grid pass on frames that look identical.
+# (restored == closed), a re-open of the same desktop reproduced it (reopen == open), the surface
+# sat on the overlay level while open and on no level while closed or after either close, and the
+# model published exactly once per open of an unchanged desktop. That last one is the only machine
+# witness AC-10 (the signature gate) can have: a mode that dropped it would let a rebuilding grid
+# pass on frames that look identical.
 check "the overview mode targets the registered overview panel by name" 0 \
     "$(grep -Fc 'OV_NAME="overview"' "$NS" | awk '{print ($1>=1)?0:1}')"
 check "the overview mode is armed twice: preamble gate and the scene itself" 0 \
@@ -665,6 +672,75 @@ check "the overview mode needs the empty workspace its card shows" 0 \
     "$(grep -Fc 'the compositor lists' "$NS" | awk '{print ($1>=1)?0:1}')"
 check "the overview mode pins one publish per unchanged desktop (AC-10)" 0 \
     "$(grep -Fc 'the signature gate is not holding' "$NS" | awk '{print ($1>=1)?0:1}')"
+# The other side of the same gate, and the fixture it depends on: a real compositor change has to
+# repaint, and the two workspaces the frame shows must come from a dispatcher the nested config
+# actually answers to (a Lua dispatcher that silently did nothing was the first measured failure).
+check "the overview mode fails when a real change never repaints" 0 \
+    "$(grep -Fc 'the focus frame equals the re-opened frame' "$NS" | awk '{print ($1>=1)?0:1}')"
+check "the overview mode counts rebuilds across the real change" 0 \
+    "$(grep -Fc 'rebuilds went' "$NS" | awk '{print ($1>=1)?0:1}')"
+check "the overview mode moves the window through the Lua dispatcher the control scene proved" 0 \
+    "$(grep -Fc 'window.move({ workspace = $OV_OTHER })' "$NS" | awk '{print ($1>=1)?0:1}')"
+check "the overview mode refuses a fixture that moved no window" 0 \
+    "$(grep -Fc 'the fixture moved no window' "$NS" | awk '{print ($1>=1)?0:1}')"
+check "the overview mode refuses a fixture whose view never came back" 0 \
+    "$(grep -Fc 'the view sits on' "$NS" | awk '{print ($1>=1)?0:1}')"
+# The three claims the byte pairs carry, each with the assertion that makes it mean something:
+# the close must leave no surface in the layer dump (twice — once on the unchanged desktop, once
+# after a live rebuild, which is where an orphan hides), the re-open of an unchanged desktop must
+# reproduce the first open, and the five states have to be photographed, not three.
+check "the overview mode fails when the close leaves the sheet mapped" 0 \
+    "$(grep -Fc 'the close left the surface on level' "$NS" | awk '{print ($1==2)?0:1}')"
+check "the overview mode fails when a re-open differs from the first open" 0 \
+    "$(grep -Fc 'the re-opened frame differs from the first open' "$NS" | awk '{print ($1>=1)?0:1}')"
+check "the overview mode publishes one publish per open of an unchanged desktop" 0 \
+    "$(grep -Fc 'expected 2 —' "$NS" | awk '{print ($1>=1)?0:1}')"
+check "the overview mode photographs five states" 0 \
+    "$(grep -Fc 'for state in closed open restored reopen focus' "$NS" | awk '{print ($1==1)?0:1}')"
+# The door. `--any-display` was measured answering a config error with exit 0, so a scene can only
+# prove the toggle by the shell's own log line; the call itself must name the instance this run
+# started, both so it works and so it cannot reach another session (L1).
+check "the overview mode addresses the ipc door by the pid it recorded" 0 \
+    "$(grep -Fc 'qs ipc --pid "$(cat "$PIDDIR/ui.pid"' "$NS" | awk '{print ($1>=1)?0:1}')"
+check "the overview mode reports a process that died on the toggle" 0 \
+    "$(grep -Fc 'a process of this run died on the toggle' "$NS" | awk '{print ($1>=1)?0:1}')"
+
+# A positioned container with forbidden child anchors logs a scene WARN that the error classifier
+# does not match, and the layout it breaks is invisible in the source. The gate is guarded both
+# ways: the harness must grep for the phrase, and the phrase must be the one QML really prints —
+# the line below is copied from a live nested ui.log of 2026-12-05, not written to match the grep.
+check "the base run fails on a container QML says cannot lay out" 0 \
+    "$(grep -Fc 'will not function' "$NS" | awk '{print ($1>=2)?0:1}')"
+CL_ROW="$(printf '\033[33m  WARN\033[97m scene\033[0m: QML Row at @WorkspaceOverview.qml[146:13]: Cannot specify left, right, horizontalCenter, fill or centerIn anchors for items inside Row. Row will not function.')"
+check "the layout gate trips on the line QML really prints" 0 \
+    "$(printf '%s\n' "$CL_ROW" | grep -aqi 'will not function'; echo $?)"
+
+# The error classifier itself, measured rather than asserted. Every live scene dies here first:
+# the private bus has no org.bluez and no portal host, so two toolkit categories log a line
+# containing `QDBusError`, and OUR_PATTERN counts that as one of ours (measured 2026-12-05, both
+# with and without a mode armed). The exemption is therefore guarded on both sides at once — the
+# two lines must stop counting, and a line the UI logs under its own `qt.qml` category must keep
+# counting. The patterns are read out of the harness rather than repeated here, so this row judges
+# the classifier the scenes actually run with; an extraction that fails leaves an empty pattern,
+# which excludes every line and reddens the second row instead of passing vacuously.
+# The bluez sample keeps the message, severity and colour prefix as the live ui.log prints them and
+# shortens only the log namespace that carries them: the exemption keys on the message, and L1
+# reads the toolkit's own name in a code line as a service this session does not own. The full
+# line, namespace included, is quoted in tools/nested.sh's comment directly above LIB_PATTERN.
+LIB_RE="$(grep -m1 -E '^LIB_PATTERN=' "$NS" | sed -E "s/^LIB_PATTERN='//; s/'$//")"
+OUR_RE="$(grep -m1 -E '^OUR_PATTERN=' "$NS" | sed -E "s/^OUR_PATTERN='//; s/'$//")"
+CL_BLUEZ="$(printf '\033[33m  WARN\033[97m qs.dbus.objectmanager\033[0m: Failed to create DBusObjectManagerInterface for "org.bluez" "/" : QDBusError("", "")')"
+CL_PORTAL="$(printf '\033[33m  WARN\033[97m qt.qpa.services\033[0m: Failed to register with host portal QDBusError("org.freedesktop.DBus.Error.ServiceUnknown", "The name org.freedesktop.portal.Desktop was not provided by any .service files")')"
+CL_OWN="$(printf '\033[31m ERROR\033[97m qt.qml:42: cattinum overview: TypeError: Cannot read property "length" of null')"
+errs_of() { printf '%s\n' "$@" | grep -aiE "$OUR_RE" | grep -avE "$LIB_RE" | wc -l | tr -d ' '; }
+check "the two toolkit boot lines no longer count as UI errors of ours" 0 "$(errs_of "$CL_BLUEZ" "$CL_PORTAL")"
+check "an error the UI logs under its own qt.qml category still counts" 1 "$(errs_of "$CL_OWN")"
+check "the classifier names its exemptions instead of freeing a Qt family" 0 \
+    "$(printf '%s' "$LIB_RE" | grep -oF 'qt\.' | wc -l | tr -d ' ' | awk '{print ($1==1)?0:1}')"
+# The exemption is keyed on a message, so a *different* object-manager failure must still count:
+# only the service this private bus genuinely lacks is let through, not the whole probe.
+CL_OTHER_MGR="$(printf '\033[33m  WARN\033[97m qs.dbus.objectmanager\033[0m: Failed to create DBusObjectManagerInterface for "org.a11y.Bus" "/" : QDBusError("", "")')"
+check "the bluez exemption does not free every object-manager failure" 1 "$(errs_of "$CL_OTHER_MGR")"
 VAN_LINE="$(grep -n 'CATTINUM_NOTIFD=1' "$NS" | head -1 | cut -d: -f1)"
 AGS_LINE="$(grep -nF -- 'qs -p "$CATTINUM_UI_DIR"' "$NS" | head -1 | cut -d: -f1)"
 if [ -n "$VAN_LINE" ] && [ -n "$AGS_LINE" ] && [ "$VAN_LINE" -lt "$AGS_LINE" ]; then
