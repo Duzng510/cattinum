@@ -44,6 +44,11 @@ QtObject {
 
     readonly property real selectDimAlpha: 0.55
 
+    // The overview sheet: how much of the desktop shows through it, and the shortest
+    // workspace card the grid draws (a taller one grows with its window chips).
+    readonly property real overviewScrim: 0.92
+    readonly property int overviewCardHeight: 96
+
     // Motion knobs mirror the AGS env doors: a reduced-motion preference lands the
     // final frame now, and CATTINUM_EXIT_MS is the capture's exit-duration lever.
     readonly property bool reducedMotion: {
@@ -54,7 +59,7 @@ QtObject {
     readonly property int exitMs: reducedMotion ? 0 : (Number(Quickshell.env("CATTINUM_EXIT_MS")) || 120)
     readonly property int hoverMs: reducedMotion ? 0 : 120
 
-    // The one authoritative bar refresh period (T090's ui-tick.ts): one variable
+    // The one authoritative bar refresh period (ui-tick.ts): one variable
     // freezes the whole bar, which the capture controls rely on.
     readonly property int tickMs: {
         const raw = Quickshell.env("CATTINUM_UI_TICK_MS");

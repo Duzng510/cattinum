@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Duzng510
 
-// Port of ui/widget/presentation/dock.ts (T017/T040). Pure: windows and the pinned
+// Port of ui/widget/presentation/dock.ts. Pure: windows and the pinned
 // list in, the ordered cells out. The rules the AGS surface had:
 //   - one cell per running application (grouped by the app its WM_CLASS resolves to),
 //     plus one per pinned app that is not running;
@@ -42,7 +42,8 @@ function appForId(apps, id) {
   return apps.find(a => baseName(a.id) === want) ?? null
 }
 
-function appForClass(apps, wmClass) {
+/** The desktop entry a WM_CLASS resolves to, or null: the same match the dock cell and the overview card share. */
+export function appForClass(apps, wmClass) {
   const want = String(wmClass ?? "").toLowerCase().trim()
   if (!want) return null
   return apps.find(a => a.startupClass && a.startupClass.toLowerCase() === want) ?? null

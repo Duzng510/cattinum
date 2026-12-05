@@ -194,7 +194,7 @@ if [ "${CATTINUM_NESTED_NOTIF:-0}" = "1" ]; then
     fi
 fi
 # The OSD contract: the overlay is photographed hidden, then volume, then brightness.
-# The preview is driven through `qs ipc call cattinum osd <channel>` (the spec §3.1 door)
+# The preview is driven through `nested_ipc osd <channel>` (the spec §3.1 door)
 # only while CATTINUM_OSD_PREVIEW is on — this run exports it so a plain `bin/cattinum ui` never
 # has the seam, and the value comes from osdPreviewView, never a device write (L9).
 # Validated here, before any window is opened.
@@ -397,7 +397,7 @@ if [ "${CATTINUM_NESTED_CALENDAR:-0}" = "1" ]; then
 fi
 # The screenshot scene: the overlay paints a band and the release hands a pinned
 # `grim` command to the exec door. This machine injects no pointer event, so the run drives
-# the two moments of a drag through `qs ipc --any-display call cattinum screenshot rect|capture` behind
+# the two moments of a drag through `nested_ipc screenshot rect|capture` behind
 # CATTINUM_SCREENSHOT_SEAM — the door app.ts only mounts while the van is on, so a plain `bin/cattinum ui`
 # never has a request that can write a file. The bar clock is frozen (the confound control) so
 # the select↔saved diff has exactly one author: the band. Validated before any window opens.
@@ -413,7 +413,7 @@ fi
 # The runner scene (the input vocabulary). The panel types a command into an open input box and
 # shows the allowlist verdict — a `dispatched` verdict means the request left the exec door (never
 # that a process ran), a `blocked` verdict reaches nothing. This machine injects no keyboard event
-# so the run drives the verdict through `qs ipc --any-display call cattinum runner <command>` behind
+# so the run drives the verdict through `nested_ipc runner <command>` behind
 # CATTINUM_RUNNER_SEAM — the door app.ts only mounts while the valve is on, so a plain
 # `bin/cattinum ui` never has a request that submits a command. The scene submits commands that are
 # NOT on the allowlist, so nothing dispatches and no process is spawned in the nested session; the
@@ -427,6 +427,26 @@ if [ "${CATTINUM_NESTED_RUNNER:-0}" = "1" ]; then
     if [ "$LIMIT" -lt 40 ]; then
         echo "raising the nested timeout to 40s: the runner mode opens the panel, types a command and re-grabs"
         LIMIT=40
+    fi
+fi
+# The overview contract: like quickactions it is closed→open→restored through the registry
+# door, and the bar clock is frozen so `restored` is byte-comparable with `closed`. It also
+# needs the compositor: a second workspace is created by a dispatch into our own nested
+# instance so one frame carries an occupied card, an active card and an empty one, and the
+# surface's layer level is read back from the compositor rather than assumed.
+if [ "${CATTINUM_NESTED_OVERVIEW:-0}" = "1" ]; then
+    command -v hyprctl >/dev/null 2>&1 || { echo "MISSING hyprctl (the workspace fixture and the layer level are read from the compositor)"; exit 1; }
+    : "${CATTINUM_PANEL_ENTER_MS:=1600}"
+    if ! printf '%s' "$CATTINUM_PANEL_ENTER_MS" | grep -qE '^[0-9]+$'; then
+        echo "CATTINUM_PANEL_ENTER_MS must be a number of milliseconds; got: $CATTINUM_PANEL_ENTER_MS"
+        exit 2
+    fi
+    export CATTINUM_PANEL_ENTER_MS
+    : "${CATTINUM_UI_TICK_MS:=600000}"
+    export CATTINUM_UI_TICK_MS
+    if [ "$LIMIT" -lt 80 ]; then
+        echo "raising the nested timeout to 80s: the overview mode moves a window, opens, settles, closes, settles, re-opens, settles, focuses, settles and closes again"
+        LIMIT=80
     fi
 fi
 
@@ -486,7 +506,7 @@ IS_BEFORE="$(list_signatures)"
 
 # A private session bus, so the UI's notification/tray bindings bind the
 # names they need without ever touching the desktop's real session bus. Without
-# this, `AstalNotifd`/`AstalTray` on the inherited bus either fail to own a name
+# this, the notifd/tray services on the inherited bus either fail to own a name
 # (the real one is held by quickshell — the tray would read permanently empty) or,
 # worse, the next shell becomes the real session's notification daemon (L1).
 # The socket lives in our runtime dir, never a dbus-run-session /tmp default.
@@ -528,6 +548,25 @@ echo "private session bus: pid $BUS_PID on $BUS_SOCKET"
 # never inherit the first one's address — which would put its clicks on a session
 # that is not the one being measured.
 echo "$BUS_ADDR" > "$PIDDIR/bus.addr"
+# The one door every scene uses to reach the shell, addressed by the pid this run recorded
+# (L1: only what this script started). `qs ipc --any-display` cannot reach the shell at all —
+# the config is not under an XDG config directory, so the client answers `Could not find
+# "default" config directory or shell.qml in any valid config path.` and still exits 0, which
+# makes every assert behind it true on a closed door (measured 2026-12-05). Addressing by
+# config path would additionally match a *different* session's instance, which is exactly what
+# the nested run exists to avoid.
+nested_ipc() {
+    DBUS_SESSION_BUS_ADDRESS="$BUS_ADDR" \
+        qs ipc --pid "$(cat "$PIDDIR/ui.pid" 2>/dev/null || echo 0)" call cattinum "$@" 2>&1
+}
+# The same door with a deadline. `timeout` execs a program, so the bound lives here rather than
+# around the call — and a request that never comes back is the run failing, not a scene skipped.
+nested_ipc_bound() {
+    local limit="$1"
+    shift
+    DBUS_SESSION_BUS_ADDRESS="$BUS_ADDR" \
+        timeout "$limit" qs ipc --pid "$(cat "$PIDDIR/ui.pid" 2>/dev/null || echo 0)" call cattinum "$@" 2>&1
+}
 
 env -u HYPRLAND_INSTANCE_SIGNATURE -u SWAYSOCK -u DISPLAY \
     DBUS_SESSION_BUS_ADDRESS="$BUS_ADDR" \
@@ -550,7 +589,7 @@ export WAYLAND_DISPLAY="$NESTED_DISPLAY"
 echo "nested display: $NESTED_DISPLAY (in $SOCKDIR), timeout ${LIMIT}s"
 
 # The UI must talk to the compositor it is drawn on. the shell inherits
-# HYPRLAND_INSTANCE_SIGNATURE from the parent session, and AstalHyprland
+# HYPRLAND_INSTANCE_SIGNATURE from the parent session, and Quickshell.Hyprland
 # resolves that — so without this the bar would read the *live* desktop's
 # workspaces and windows, and a click in a capture would dispatch into it
 # (L1). The signature is found by diffing the instance directory, the
@@ -638,12 +677,21 @@ nested_grim "$WORK/$STEM-with-bar.png" || { echo "grim failed"; exit 1; }
 H_NO=$(sha256sum "$WORK/$STEM-without-bar.png" | cut -d' ' -f1)
 H_YES=$(sha256sum "$WORK/$STEM-with-bar.png" | cut -d' ' -f1)
 # Who speaks the line decides whose error it is. A six-line script that only
-# binds AstalHyprland prints the same `Json-CRITICAL
+# binds Quickshell.Hyprland prints the same `Json-CRITICAL
 # json_object_get_int_member: assertion 'node != NULL' failed` inside the parent
 # session (measured 2026-11-26), so any GLib log domain that is not `Gjs` belongs
-# to libastal/gdk, not to us. They are counted on their own line and never
+# to gdk/the toolkit, not to us. They are counted on their own line and never
 # hidden — same treatment as the upstream tsc diagnostics in verify.sh.
-LIB_PATTERN='(Json|GLib|Gdk|Gio|Ayatana|Wp)[A-Za-z_-]*(CRITICAL|WARNING|Message)'
+# Two non-GLib categories speak the same way on this machine (measured 2026-12-05): the private
+# bus this harness starts has no `org.bluez`, so the toolkit's dbus object manager logs `Failed to
+# create DBusObjectManagerInterface for "org.bluez"`, and no portal host, so Qt's platform
+# integration logs `Failed to register with host portal`. Both carry the text `QDBusError`, which
+# OUR_PATTERN below reads as one of ours. They are exempted by their message, never by a `qt.`
+# prefix or a whole log namespace: the UI's own `console.error` reaches the log under `qt.qml`, and
+# a family-wide exemption would hide the subject the gate exists to catch. The bluez exemption
+# quotes the message rather than the category that prints it, because L1 reads the toolkit's name
+# in a code line as a service this session does not own — and it is right to.
+LIB_PATTERN='(Json|GLib|Gdk|Gio|Ayatana|Wp)[A-Za-z_-]*(CRITICAL|WARNING|Message)|qt\.qpa\.services|DBusObjectManagerInterface for "org\.bluez"'
 OUR_PATTERN='error|exception|critical'
 ERRS=$(grep -aiE "$OUR_PATTERN" "$PIDDIR/ui.log" 2>/dev/null | grep -avE "$LIB_PATTERN" | wc -l)
 if [ "$EXPECT_DAEMON" = 0 ]; then
@@ -745,6 +793,16 @@ esac
 if [ "$WALL_LEVELS" != "0" ]; then
     echo "wallpaper: surfaces reached levels [${WALL_LEVELS:-none}]; only 0 (background) leaves app windows visible"
     hyprctl -i "$NESTED_IS" -j layers 2>/dev/null | grep -aB4 '"namespace": "cattinum-wallpaper"' | head -20
+    exit 1
+fi
+
+# A positioned container whose children carry forbidden anchors silently stops laying out. QML says
+# so — as a scene WARN, which the error classifier below never matches — and the overview hit exactly
+# this in the live run of 2026-12-05: a `Row` with an `anchors.right` child renders a header that is
+# there in the source and absent on screen. Named, because a frame of a broken layout is not evidence.
+if grep -aqi 'will not function' "$PIDDIR/ui.log"; then
+    echo "layout: QML reports a positioned container that cannot lay out its children:"
+    grep -ai 'will not function' "$PIDDIR/ui.log"
     exit 1
 fi
 
@@ -1500,8 +1558,8 @@ if [ "${CATTINUM_NESTED_PANEL:-0}" = "1" ]; then
     # panel mapping adds one, so the count moves from closed to open. A tolerant
     # token count — this harness has no fixture for the surface↔geometry pairing.
     PANEL_SURF_BEFORE="$(nested_cattinum_surface_count "$(hyprctl -i "$NESTED_IS" -j layers 2>/dev/null)")"
-    if ! DBUS_SESSION_BUS_ADDRESS="$BUS_ADDR" qs ipc --any-display call cattinum togglePanel "$PANEL_NAME" >/dev/null 2>&1; then
-        echo "panel mode: 'qs ipc --any-display call cattinum togglePanel $PANEL_NAME' did not reach the UI on the private bus"
+    if ! nested_ipc togglePanel "$PANEL_NAME" >/dev/null 2>&1; then
+        echo "panel mode: 'nested_ipc togglePanel $PANEL_NAME' did not reach the UI on the private bus"
         tail -20 "$PIDDIR/ui.log"
         exit 1
     fi
@@ -1569,7 +1627,7 @@ if [ "${CATTINUM_NESTED_PANEL:-0}" = "1" ]; then
 fi
 
 # The quickactions surface contract. The panel is toggled through the registry door
-# (`qs ipc --any-display call cattinum togglePanel quickactions`, never a stray visible=true) and
+# (`nested_ipc togglePanel quickactions`, never a stray visible=true) and
 # photographed in three states: closed, open (settled), and restored after a close. Two
 # things make the sha claim honest rather than a timing coincidence:
 #   * the decisive witness is the UI's own log — "cattinum panel: open quickactions" and
@@ -1598,8 +1656,8 @@ if [ "${CATTINUM_NESTED_REDUCED_MOTION:-0}" = "1" ]; then
     # relies on its closed↔restored byte-equality.
     RM_NAME="calendar"
     osd_quiesce() {
-        if ! DBUS_SESSION_BUS_ADDRESS="$BUS_ADDR" qs ipc --any-display call cattinum hideOsd >/dev/null 2>&1; then
-            echo "reduced-motion mode: 'qs ipc --any-display call cattinum hideOsd' did not reach the UI"
+        if ! nested_ipc hideOsd >/dev/null 2>&1; then
+            echo "reduced-motion mode: 'nested_ipc hideOsd' did not reach the UI"
             KEEP_WORK=1
             exit 1
         fi
@@ -1608,8 +1666,8 @@ if [ "${CATTINUM_NESTED_REDUCED_MOTION:-0}" = "1" ]; then
     osd_quiesce
     grim "$WORK/$STEM-rm-base.png" || { echo "reduced-motion mode: grim on the control frame failed"; KEEP_WORK=1; exit 1; }
 
-    if ! DBUS_SESSION_BUS_ADDRESS="$BUS_ADDR" qs ipc --any-display call cattinum togglePanel "$RM_NAME" >/dev/null 2>&1; then
-        echo "reduced-motion mode: 'qs ipc call cattinum togglePanel $RM_NAME' did not reach the UI"
+    if ! nested_ipc togglePanel "$RM_NAME" >/dev/null 2>&1; then
+        echo "reduced-motion mode: 'qs ipc --pid "$(cat "$PIDDIR/ui.pid")" call cattinum togglePanel $RM_NAME' did not reach the UI"
         tail -20 "$PIDDIR/ui.log"
         KEEP_WORK=1
         exit 1
@@ -1622,7 +1680,7 @@ if [ "${CATTINUM_NESTED_REDUCED_MOTION:-0}" = "1" ]; then
     grim "$WORK/$STEM-rm-panel-early.png" || { echo "reduced-motion mode: grim on the early panel frame failed"; KEEP_WORK=1; exit 1; }
     sleep 2
     grim "$WORK/$STEM-rm-panel-settled.png" || { echo "reduced-motion mode: grim on the settled panel frame failed"; KEEP_WORK=1; exit 1; }
-    if ! DBUS_SESSION_BUS_ADDRESS="$BUS_ADDR" qs ipc --any-display call cattinum togglePanel "$RM_NAME" >/dev/null 2>&1; then
+    if ! nested_ipc togglePanel "$RM_NAME" >/dev/null 2>&1; then
         echo "reduced-motion mode: the second toggle (close) did not reach the UI"
         KEEP_WORK=1
         exit 1
@@ -1633,7 +1691,7 @@ if [ "${CATTINUM_NESTED_REDUCED_MOTION:-0}" = "1" ]; then
     # motion, not about when a transient hides. With CATTINUM_EXIT_MS=4000 an animated
     # plate would still be on screen at this grab (its ramp ends at 5.5 s); under the
     # preference it cleared the moment the deadline fired.
-    if ! DBUS_SESSION_BUS_ADDRESS="$BUS_ADDR" qs ipc --any-display call cattinum osd volume >/dev/null 2>&1; then
+    if ! nested_ipc osd volume >/dev/null 2>&1; then
         echo "reduced-motion mode: the osd preview request did not reach the UI"
         KEEP_WORK=1
         exit 1
@@ -1719,8 +1777,8 @@ if [ "${CATTINUM_NESTED_QUICKACTIONS:-0}" = "1" ]; then
 
     grim "$WORK/$STEM-qa-closed.png" || { echo "quickactions mode: grim on the closed state failed"; KEEP_WORK=1; exit 1; }
     QA_SURF_BEFORE="$(nested_cattinum_surface_count "$(hyprctl -i "$NESTED_IS" -j layers 2>/dev/null)")"
-    if ! DBUS_SESSION_BUS_ADDRESS="$BUS_ADDR" qs ipc --any-display call cattinum togglePanel "$QA_NAME" >/dev/null 2>&1; then
-        echo "quickactions mode: 'qs ipc --any-display call cattinum togglePanel $QA_NAME' did not reach the UI on the private bus"
+    if ! nested_ipc togglePanel "$QA_NAME" >/dev/null 2>&1; then
+        echo "quickactions mode: 'nested_ipc togglePanel $QA_NAME' did not reach the UI on the private bus"
         tail -20 "$PIDDIR/ui.log"
         KEEP_WORK=1
         exit 1
@@ -1730,7 +1788,7 @@ if [ "${CATTINUM_NESTED_QUICKACTIONS:-0}" = "1" ]; then
     QA_SURF_MID="$(nested_cattinum_surface_count "$(hyprctl -i "$NESTED_IS" -j layers 2>/dev/null)")"
     # Close it back down through the same door and settle, so `restored` proves the surface
     # returns to its resting pixels rather than leaving a half-hidden window behind.
-    if ! DBUS_SESSION_BUS_ADDRESS="$BUS_ADDR" qs ipc --any-display call cattinum togglePanel "$QA_NAME" >/dev/null 2>&1; then
+    if ! nested_ipc togglePanel "$QA_NAME" >/dev/null 2>&1; then
         echo "quickactions mode: the second toggle (close) did not reach the UI on the private bus"
         KEEP_WORK=1
         exit 1
@@ -1810,8 +1868,313 @@ if [ "${CATTINUM_NESTED_QUICKACTIONS:-0}" = "1" ]; then
     echo "quickactions measured: $QA_NAME open+close via registry (open $QA_OPEN_BEFORE→$QA_OPEN_AFTER, close $QA_CLOSE_BEFORE→$QA_CLOSE_AFTER); open differs from closed, restored==closed, surfaces $QA_SURF_BEFORE→$QA_SURF_MID→$QA_SURF_AFTER"
 fi
 
+# The overview contract. The fullscreen surface is toggled through the registry door and
+# photographed five ways — closed, open, restored, re-opened, focused — and every claim below has its
+# own witness:
+#   * the frames: closed ≠ open (the sheet painted), restored == closed (nothing leaked, the desktop
+#     is back — §C of the task), and re-open == open (an unchanged desktop publishes one grid, not a
+#     stale or a drifting one);
+#   * the compositor: `cattinum-overview` is absent from the layer dump while closed and sits on
+#     level 3 (overlay) while open, so the surface is credited to the layershell rather than to a
+#     stray window — and it is absent again after both closes, including the close that follows a
+#     live rebuild, which is where an orphaned overview would be caught;
+#   * the model: one `cattinum overview: rebuild` line per open of an unchanged desktop, then a
+#     larger count across a real focus change. That pair is the only way AC-10 can be measured at
+#     all: a gate that publishes nothing would also pass a "frames never change" check.
+# The grid needs more than one workspace to show anything, so the fixture moves the one nested window
+# to a second workspace and brings the view back: the occupied card, the empty card and the active
+# mark then all exist in one frame, each caused by this harness and read back from the compositor.
+# Headless as every other mode: Escape is logged as Human AC, never pressed here.
+if [ "${CATTINUM_NESTED_OVERVIEW:-0}" = "1" ]; then
+    OV_NAME="overview"
+    settle_s="$(awk -v ms="$CATTINUM_PANEL_ENTER_MS" 'BEGIN{printf "%.2f", ms/1000 + 1}')"
+    OV_BASE="$(nested_active_id_of "$(hyprctl -i "$NESTED_IS" -j activeworkspace 2>/dev/null)")"
+    OV_BASE="${OV_BASE:-1}"
+    OV_OTHER=$(( OV_BASE + 1 ))
+
+    OV_OPEN_BEFORE="$(grep -ac "cattinum panel: open $OV_NAME" "$PIDDIR/ui.log" 2>/dev/null || true)"
+    OV_OPEN_BEFORE="${OV_OPEN_BEFORE:-0}"
+    OV_CLOSE_BEFORE="$(grep -ac "cattinum panel: close $OV_NAME" "$PIDDIR/ui.log" 2>/dev/null || true)"
+    OV_CLOSE_BEFORE="${OV_CLOSE_BEFORE:-0}"
+    OV_REBUILD_BEFORE="$(grep -ac "cattinum overview: rebuild" "$PIDDIR/ui.log" 2>/dev/null || true)"
+    OV_REBUILD_BEFORE="${OV_REBUILD_BEFORE:-0}"
+
+    # The fixture, on our own instance, read back before it is believed. This compositor answers
+    # `dispatch` through the Lua registry (a stock name comes back `expected a dispatcher (e.g.
+    # hl.dsp.window.close()) or a lua function`, measured 2026-12-05), so the scene uses the same
+    # dispatchers the click control at L-A has already proven here: `hl.dsp.window.move` moves the
+    # *focused* client without the view following it. The view therefore goes to the client first —
+    # measured on 2026-11-27 that a move with nothing focused prints `ok` and moves nothing.
+    # Outcome: `$OV_OTHER` holds the window and `$OV_BASE` stays empty *and active*, which Hyprland
+    # never destroys, so one frame carries an occupied card, an empty card and the active mark —
+    # each caused by this harness and read back from the compositor.
+    OV_TITLE="cattinum-evidence"
+    OV_CLIENT_WS="$(nested_workspace_id_of "$(nested_client_of_title "$(hyprctl -i "$NESTED_IS" -j clients 2>/dev/null)" "$OV_TITLE")")"
+    if [ -z "${OV_CLIENT_WS:-}" ]; then
+        echo "overview mode: no \"$OV_TITLE\" client on the nested instance — there is no window to make a card from"
+        KEEP_WORK=1
+        exit 1
+    fi
+    if [ "$OV_CLIENT_WS" != "$OV_BASE" ]; then
+        echo "overview mode: the fixture needs the client and the view on one workspace (client on $OV_CLIENT_WS,"
+        echo "          view on $OV_BASE); otherwise the move would act on whatever else is focused."
+        KEEP_WORK=1
+        exit 1
+    fi
+    hyprctl -i "$NESTED_IS" dispatch "hl.dsp.window.move({ workspace = $OV_OTHER })" >/dev/null 2>&1 \
+        || { echo "overview mode: the fixture dispatch hl.dsp.window.move to workspace $OV_OTHER failed"; KEEP_WORK=1; exit 1; }
+    sleep 2
+    # Measured 2026-12-05 on this nested instance: the move carries the view with it, which leaves
+    # `$OV_BASE` empty *and inactive* — and an inactive empty workspace is destroyed, so the grid
+    # would show one card. Focusing back is therefore part of the fixture, not a nicety: it creates
+    # the empty-and-active workspace the scene is about, and the read-back refuses a fixture where
+    # the view never came back.
+    hyprctl -i "$NESTED_IS" dispatch "hl.dsp.focus({ workspace = $OV_BASE })" >/dev/null 2>&1 \
+        || { echo "overview mode: returning the view to workspace $OV_BASE failed"; KEEP_WORK=1; exit 1; }
+    sleep 1
+    OV_WIN_WS="$(nested_workspace_id_of "$(nested_client_of_title "$(hyprctl -i "$NESTED_IS" -j clients 2>/dev/null)" "$OV_TITLE")")"
+    OV_VIEW_WS="$(nested_active_id_of "$(hyprctl -i "$NESTED_IS" -j activeworkspace 2>/dev/null)")"
+    OV_WS_LIST="$(hyprctl -i "$NESTED_IS" -j workspaces 2>/dev/null)"
+    # Special workspaces carry a negative id; the overview hides them, so the count does too.
+    OV_WS_COUNT="$(printf '%s' "$OV_WS_LIST" | tr -d ' \n' | grep -o '"id":[0-9-]*' | grep -cv ':-')"
+    if [ "${OV_VIEW_WS:-none}" != "$OV_BASE" ]; then
+        echo "overview mode: the view sits on ${OV_VIEW_WS:-nothing}, not $OV_BASE — the frame's active mark would"
+        echo "          belong to a workspace this scene never arranged."
+        KEEP_WORK=1
+        exit 1
+    fi
+    if [ "${OV_WIN_WS:-none}" != "$OV_OTHER" ]; then
+        echo "overview mode: the fixture moved no window — \"$OV_TITLE\" sits on ${OV_WIN_WS:-nothing} while the frame"
+        echo "          is meant to show $OV_OTHER occupied and $OV_BASE empty and active."
+        KEEP_WORK=1
+        exit 1
+    fi
+    if [ "${OV_WS_COUNT:-0}" -lt 2 ]; then
+        echo "overview mode: the compositor lists $OV_WS_COUNT workspace(s) after the fixture — an empty"
+        echo "          workspace is the subject of one card, so without a second one the frame proves nothing."
+        KEEP_WORK=1
+        exit 1
+    fi
+
+    grim "$WORK/$STEM-ov-closed.png" || { echo "overview mode: grim on the closed state failed"; KEEP_WORK=1; exit 1; }
+    OV_LEVELS_CLOSED="$(nested_layer_levels_of "$(hyprctl -i "$NESTED_IS" -j layers 2>/dev/null)" "cattinum-$OV_NAME" | sort -u | tr '\n' ' ')"
+    if [ -n "${OV_LEVELS_CLOSED// /}" ]; then
+        echo "overview mode: the closed state already reports the surface on level(s) [$OV_LEVELS_CLOSED] —"
+        echo "          a mapped overview behind a closed desktop is the orphan the task forbids."
+        KEEP_WORK=1
+        exit 1
+    fi
+    # `nested_ipc` (defined once beside the private bus) is the door; the toggles below are the
+    # only way this scene opens the sheet, so a reply is a measurement and not a wish.
+    # Which processes this run still owns, read from the pids it recorded (L1). A failure line that
+    # cannot say whether the compositor outlived the call is a guess dressed up as a measurement.
+    # `ps` rather than `kill -0`: this only ever looks, and the harness must not hold a signalling
+    # form that a later edit could turn into one.
+    nested_alive() {
+        local p out=""
+        for p in hyprland ui core dbus; do
+            [ -n "$(ps -o stat= -p "$(cat "$PIDDIR/$p.pid" 2>/dev/null || true)" 2>/dev/null)" ] \
+                && out="$out $p"
+        done
+        printf '%s' "${out# }"
+    }
+    # One toggle, with the process set read on both sides of it.
+    ov_toggle() {
+        local pre post reply
+        pre="$(nested_alive)"
+        reply="$(nested_ipc togglePanel "$OV_NAME")"
+        post="$(nested_alive)"
+        if [ "$pre" != "$post" ]; then
+            echo "overview mode: a process of this run died on the toggle (reply [$reply]) —"
+            echo "          alive before [$pre], after [$post]"
+            tail -20 "$PIDDIR/ui.log"
+            KEEP_WORK=1
+            exit 1
+        fi
+        # The set is read from the pidfiles this run wrote, so a daemon it reused rather than
+        # started is legitimately missing from it — the compositor and the UI never are.
+        case " $pre " in *" hyprland "*) ;; *)
+            echo "overview mode: the nested compositor is not running before the toggle: [$pre]"
+            KEEP_WORK=1; exit 1;; esac
+        case " $pre " in *" ui "*) ;; *)
+            echo "overview mode: the UI this run started is not running before the toggle: [$pre]"
+            KEEP_WORK=1; exit 1;; esac
+    }
+
+    ov_toggle
+    if ! grep -aq "cattinum panel: open $OV_NAME" "$PIDDIR/ui.log"; then
+        echo "overview mode: the toggle answered but the shell never logged the open — alive [$(nested_alive)]"
+        tail -20 "$PIDDIR/ui.log"
+        KEEP_WORK=1
+        exit 1
+    fi
+    sleep "$settle_s"
+    grim "$WORK/$STEM-ov-open.png" || { echo "overview mode: grim on the open state failed"; KEEP_WORK=1; exit 1; }
+    OV_LEVELS="$(nested_layer_levels_of "$(hyprctl -i "$NESTED_IS" -j layers 2>/dev/null)" "cattinum-$OV_NAME" | sort -u | tr '\n' ' ')"
+    OV_REBUILDS=$(( $(grep -ac "cattinum overview: rebuild" "$PIDDIR/ui.log" 2>/dev/null || true) - OV_REBUILD_BEFORE ))
+    H_OC=$(sha256sum "$WORK/$STEM-ov-closed.png" | cut -d' ' -f1)
+    H_OO=$(sha256sum "$WORK/$STEM-ov-open.png" | cut -d' ' -f1)
+
+    if [ "$OV_LEVELS" != "3 " ]; then
+        echo "overview mode: the open surface reached level(s) [${OV_LEVELS:-none}], expected 3 (overlay) —"
+        echo "          below the bar band it would be hidden by it, above it nothing changes."
+        KEEP_WORK=1
+        exit 1
+    fi
+    if [ "$H_OC" = "$H_OO" ]; then
+        echo "overview mode: the open frame equals the closed frame ($H_OC) — the sheet never painted, nothing published"
+        KEEP_WORK=1
+        exit 1
+    fi
+    # AC-10, measured: one publish for one unchanged desktop.
+    if [ "$OV_REBUILDS" -ne 1 ]; then
+        echo "overview mode: the surface rebuilt $OV_REBUILDS time(s) while the desktop stood still, expected 1 —"
+        echo "          the signature gate is not holding: an unchanged desktop must publish exactly once."
+        KEEP_WORK=1
+        exit 1
+    fi
+
+    # Close, and the desktop has to come back exactly: the same bytes as the closed frame and no
+    # surface left in the layer dump. The order is measured, not cosmetic — the focus dispatch
+    # below destroys a workspace, so the byte pair must be taken while the desktop is still the one
+    # the closed frame saw.
+    ov_toggle
+    sleep "$settle_s"
+    grim "$WORK/$STEM-ov-restored.png" || { echo "overview mode: grim on the restored state failed"; KEEP_WORK=1; exit 1; }
+    H_OR=$(sha256sum "$WORK/$STEM-ov-restored.png" | cut -d' ' -f1)
+    OV_LEVELS_R="$(nested_layer_levels_of "$(hyprctl -i "$NESTED_IS" -j layers 2>/dev/null)" "cattinum-$OV_NAME" | sort -u | tr '\n' ' ')"
+    if [ -n "${OV_LEVELS_R// /}" ]; then
+        echo "overview mode: the close left the surface on level(s) [$OV_LEVELS_R] — the orphan the task forbids."
+        KEEP_WORK=1
+        exit 1
+    fi
+    if [ "$H_OC" != "$H_OR" ]; then
+        echo "overview mode: the restored frame differs from closed (closed=$H_OC restored=$H_OR)"
+        echo "          (the desktop did not come back — a leaked surface or a timer still publishing)"
+        KEEP_WORK=1
+        exit 1
+    fi
+
+    # Re-open. The surface releases its model on the way out, so a second open of an unchanged
+    # desktop must reproduce the first frame byte for byte and publish exactly once more: this is
+    # where a stale grid, a leaked rebuild, or a model that was never released would show up.
+    ov_toggle
+    sleep "$settle_s"
+    grim "$WORK/$STEM-ov-reopen.png" || { echo "overview mode: grim on the re-opened state failed"; KEEP_WORK=1; exit 1; }
+    H_O2=$(sha256sum "$WORK/$STEM-ov-reopen.png" | cut -d' ' -f1)
+    OV_REBUILDS_2=$(( $(grep -ac "cattinum overview: rebuild" "$PIDDIR/ui.log" 2>/dev/null || true) - OV_REBUILD_BEFORE ))
+    if [ "$H_O2" != "$H_OO" ]; then
+        echo "overview mode: the re-opened frame differs from the first open (open=$H_OO reopen=$H_O2) —"
+        echo "          an unchanged desktop published two different grids."
+        KEEP_WORK=1
+        exit 1
+    fi
+    if [ "$OV_REBUILDS_2" -ne 2 ]; then
+        echo "overview mode: rebuilds across open+close+open on an unchanged desktop: $OV_REBUILDS_2, expected 2 —"
+        echo "          one publish per open, and the desktop moved in between only because of this scene."
+        KEEP_WORK=1
+        exit 1
+    fi
+
+    # A real change must publish, or the gate is holding too well. Focus moves onto the occupied
+    # workspace: the compositor destroys the now-empty-and-inactive `$OV_BASE` (so the grid loses a
+    # card) and the window chip gains the focused mark (AC-06). Both the frame and the counter have
+    # to move. The counter is asserted as "more than the unchanged desktop's two", not an exact
+    # number: workspace-destroy and active-window are separate compositor events and may land on
+    # different 250 ms polls, so a pinned total would be a coin flip, not a measurement.
+    hyprctl -i "$NESTED_IS" dispatch "hl.dsp.focus({ workspace = $OV_OTHER })" >/dev/null 2>&1 \
+        || { echo "overview mode: the focus dispatch to workspace $OV_OTHER failed"; KEEP_WORK=1; exit 1; }
+    sleep 1.2
+    grim "$WORK/$STEM-ov-focus.png" || { echo "overview mode: grim on the focused state failed"; KEEP_WORK=1; exit 1; }
+    H_OF=$(sha256sum "$WORK/$STEM-ov-focus.png" | cut -d' ' -f1)
+    OV_LEVELS_F="$(nested_layer_levels_of "$(hyprctl -i "$NESTED_IS" -j layers 2>/dev/null)" "cattinum-$OV_NAME" | sort -u | tr '\n' ' ')"
+    OV_REBUILDS_F=$(( $(grep -ac "cattinum overview: rebuild" "$PIDDIR/ui.log" 2>/dev/null || true) - OV_REBUILD_BEFORE ))
+    OV_WS_F="$(printf '%s' "$(hyprctl -i "$NESTED_IS" -j workspaces 2>/dev/null)" | tr -d ' \n' | grep -o '"id":[0-9-]*' | grep -cv ':-')"
+    if [ "$OV_LEVELS_F" != "3 " ]; then
+        echo "overview mode: after the focus dispatch the surface reached level(s) [${OV_LEVELS_F:-none}], expected 3 (overlay)"
+        KEEP_WORK=1
+        exit 1
+    fi
+    if [ "$H_OF" = "$H_O2" ]; then
+        echo "overview mode: the focus frame equals the re-opened frame ($H_OF) — a workspace was destroyed and a"
+        echo "          window focused, yet nothing repainted: the signature gate is freezing the grid."
+        KEEP_WORK=1
+        exit 1
+    fi
+    if [ "$OV_REBUILDS_F" -le "$OV_REBUILDS_2" ]; then
+        echo "overview mode: rebuilds went $OV_REBUILDS_2 → $OV_REBUILDS_F across a real change, expected to grow —"
+        echo "          the changed desktop never reached the model."
+        KEEP_WORK=1
+        exit 1
+    fi
+
+    # Close on the changed desktop: after a live rebuild the surface still has to leave the layer
+    # dump, which is the state an orphaned overview would be caught in.
+    ov_toggle
+    sleep "$settle_s"
+    OV_LEVELS_END="$(nested_layer_levels_of "$(hyprctl -i "$NESTED_IS" -j layers 2>/dev/null)" "cattinum-$OV_NAME" | sort -u | tr '\n' ' ')"
+    if [ -n "${OV_LEVELS_END// /}" ]; then
+        echo "overview mode: after a live rebuild the close left the surface on level(s) [$OV_LEVELS_END]"
+        KEEP_WORK=1
+        exit 1
+    fi
+
+    OV_OPEN_AFTER="$(grep -ac "cattinum panel: open $OV_NAME" "$PIDDIR/ui.log" 2>/dev/null || true)"
+    OV_OPEN_AFTER="${OV_OPEN_AFTER:-0}"
+    OV_CLOSE_AFTER="$(grep -ac "cattinum panel: close $OV_NAME" "$PIDDIR/ui.log" 2>/dev/null || true)"
+    OV_CLOSE_AFTER="${OV_CLOSE_AFTER:-0}"
+    if [ "$OV_OPEN_AFTER" -lt $(( OV_OPEN_BEFORE + 2 )) ] || [ "$OV_CLOSE_AFTER" -lt $(( OV_CLOSE_BEFORE + 2 )) ]; then
+        echo "overview mode: the toggles never logged two open/close pairs (open $OV_OPEN_BEFORE → $OV_OPEN_AFTER,"
+        echo "          close $OV_CLOSE_BEFORE → $OV_CLOSE_AFTER) — the registry did not take the slot."
+        KEEP_WORK=1
+        exit 1
+    fi
+    OV_ERRS=$(grep -aiE "$OUR_PATTERN" "$PIDDIR/ui.log" 2>/dev/null | grep -avE "$LIB_PATTERN" | wc -l)
+    if [ "$OV_ERRS" -ne 0 ]; then
+        echo "overview mode: the UI logged $OV_ERRS error line(s) across the open/close —"
+        grep -aiE "$OUR_PATTERN" "$PIDDIR/ui.log" | grep -avE "$LIB_PATTERN"
+        KEEP_WORK=1
+        exit 1
+    fi
+    for state in closed open restored reopen focus; do
+        case "$state" in
+            closed)   h="$H_OC" ;;
+            open)     h="$H_OO" ;;
+            restored) h="$H_OR" ;;
+            reopen)   h="$H_O2" ;;
+            focus)    h="$H_OF" ;;
+        esac
+        {
+            printf 'evidence %s — %s\n' "$STEM" "$state"
+            printf '%-24s %s\n' 'run:' "pid $RUN_ID, commit $COMMIT7, captured $(date +%FT%T%z)"
+            printf '%-24s %s\n' 'panel:' "$OV_NAME, one surface across closed/open/restored/reopen/focus"
+            printf '%-24s %s\n' 'sha256 ov-closed:' "$H_OC"
+            printf '%-24s %s\n' 'sha256 ov-open:' "$H_OO"
+            printf '%-24s %s\n' 'sha256 ov-restored:' "$H_OR"
+            printf '%-24s %s\n' 'sha256 ov-reopen:' "$H_O2"
+            printf '%-24s %s\n' 'sha256 ov-focus:' "$H_OF"
+            printf '%-24s %s\n' 'open differs from closed:' "yes (asserted) — the sheet painted over the desktop"
+            printf '%-24s %s\n' 'restored equals closed:' "yes (asserted, clock frozen) — the desktop comes back, nothing leaks"
+            printf '%-24s %s\n' 'reopen equals open:' "yes (asserted) — an unchanged desktop publishes the same grid twice"
+            printf '%-24s %s\n' 'compositor level:' "closed: none; open: [$OV_LEVELS]; after the close: [${OV_LEVELS_R:-none}]; re-opened: [$OV_LEVELS]; after the focus dispatch: [$OV_LEVELS_F]; after the final close: [${OV_LEVELS_END:-none}] — 3 is the overlay level, read from hyprctl layers"
+            printf '%-24s %s\n' 'workspaces in frame:' "$OV_WS_COUNT reported by the nested compositor: $OV_BASE empty and active, $OV_OTHER occupied by the one real window — moved by this harness's own hl.dsp.window.move and read back from hyprctl clients; $OV_WS_F after the focus dispatch ($OV_BASE destroyed as an empty inactive workspace)"
+            printf '%-24s %s\n' 'rebuilds, unchanged desktop:' "$OV_REBUILDS open, $OV_REBUILDS_2 after re-open — the 250 ms poll ran through ${settle_s}s settles and published once per open (AC-10)"
+            printf '%-24s %s\n' 'rebuilds, changed desktop:' "$OV_REBUILDS_F — focusing $OV_OTHER removed the empty card and focused a window chip, and the grid repainted (focus frame differs, asserted)"
+            printf '%-24s %s\n' 'decisive check:' "'cattinum panel: open/close $OV_NAME' in ui.log (open $OV_OPEN_BEFORE → $OV_OPEN_AFTER, close $OV_CLOSE_BEFORE → $OV_CLOSE_AFTER) — the toggle reached the registry, not a stray surface"
+            printf '%-24s %s\n' 'ipc door:' "qs ipc --pid $(cat "$PIDDIR/ui.pid") call cattinum togglePanel $OV_NAME — the pid this run wrote, so the call cannot land on another session"
+            printf '%-24s %s\n' 'clock frozen:' "CATTINUM_UI_TICK_MS=$CATTINUM_UI_TICK_MS — closed/restored are byte-comparable; the diff is the sheet, not a ticking clock"
+            printf '%-24s %s\n' 'escape (Human AC):' "this run never presses a key or injects a pointer — Escape and the bar cell's own click are judged on the live session"
+            printf '%-24s %s\n' 'ui error lines:' "$OV_ERRS"
+            printf '%-24s %s\n' 'frame source:' "the nested output itself (grim, no crop) — instance cattinum"
+            printf '%-24s %s\n' 'display:' "$NESTED_DISPLAY (nested, instance cattinum)"
+            printf '%-24s %s\n' 'hyprland state:' "HYPRLAND_INSTANCE_SIGNATURE=$NESTED_IS (nested, not the live session)"
+        } > "$WORK/$STEM-ov-$state.txt"
+    done
+    echo "overview measured: $OV_NAME toggled twice via qs ipc --pid (open $OV_OPEN_BEFORE→$OV_OPEN_AFTER, close $OV_CLOSE_BEFORE→$OV_CLOSE_AFTER); level 3 while open, none after either close; $OV_WS_COUNT workspaces in frame ($OV_BASE empty+active, $OV_OTHER occupied) → $OV_WS_F after the focus dispatch; rebuild $OV_REBUILDS/$OV_REBUILDS_2 unchanged vs $OV_REBUILDS_F after a real change; restored==closed, reopen==open"
+fi
+
 # The media panel photographed closed, open (settled), and restored — the same registry
-# door the quickactions mode uses (`qs ipc --any-display call cattinum togglePanel media`). This machine has no
+# door the quickactions mode uses (`nested_ipc togglePanel media`). This machine has no
 # real MPRIS player, so the open frame is the honest *empty* card ("No player" / "Nothing
 # playing"), never a fabricated track (spec §8/§9): the run proves the panel opens through the
 # registry, paints its actual empty state, and returns to its resting pixels, nothing more.
@@ -1827,8 +2190,8 @@ if [ "${CATTINUM_NESTED_MEDIA:-0}" = "1" ]; then
 
     grim "$WORK/$STEM-media-closed.png" || { echo "media mode: grim on the closed state failed"; KEEP_WORK=1; exit 1; }
     MEDIA_SURF_BEFORE="$(nested_cattinum_surface_count "$(hyprctl -i "$NESTED_IS" -j layers 2>/dev/null)")"
-    if ! DBUS_SESSION_BUS_ADDRESS="$BUS_ADDR" qs ipc --any-display call cattinum togglePanel "$MEDIA_NAME" >/dev/null 2>&1; then
-        echo "media mode: 'qs ipc --any-display call cattinum togglePanel $MEDIA_NAME' did not reach the UI on the private bus"
+    if ! nested_ipc togglePanel "$MEDIA_NAME" >/dev/null 2>&1; then
+        echo "media mode: 'nested_ipc togglePanel $MEDIA_NAME' did not reach the UI on the private bus"
         tail -20 "$PIDDIR/ui.log"
         KEEP_WORK=1
         exit 1
@@ -1836,7 +2199,7 @@ if [ "${CATTINUM_NESTED_MEDIA:-0}" = "1" ]; then
     sleep "$settle_s"
     grim "$WORK/$STEM-media-open.png" || { echo "media mode: grim on the open state failed"; KEEP_WORK=1; exit 1; }
     MEDIA_SURF_MID="$(nested_cattinum_surface_count "$(hyprctl -i "$NESTED_IS" -j layers 2>/dev/null)")"
-    if ! DBUS_SESSION_BUS_ADDRESS="$BUS_ADDR" qs ipc --any-display call cattinum togglePanel "$MEDIA_NAME" >/dev/null 2>&1; then
+    if ! nested_ipc togglePanel "$MEDIA_NAME" >/dev/null 2>&1; then
         echo "media mode: the second toggle (close) did not reach the UI on the private bus"
         KEEP_WORK=1
         exit 1
@@ -1915,7 +2278,7 @@ if [ "${CATTINUM_NESTED_MEDIA:-0}" = "1" ]; then
 fi
 
 # The network panel photographed closed, open (settled), and restored — the same
-# registry door the media mode uses (`qs ipc --any-display call cattinum togglePanel network`). Whether the
+# registry door the media mode uses (`nested_ipc togglePanel network`). Whether the
 # nested session sees a wireless device or any APs is the machine's business, not this
 # scene's: the open frame carries the panel's *honest* reading (a real scan, or the truthful
 # off/none-found/no-device line), never a fabricated AP list (spec §8). The run proves
@@ -1937,8 +2300,8 @@ if [ "${CATTINUM_NESTED_NETWORK:-0}" = "1" ]; then
     # the scene does not own must not decide the byte comparison. Fail closed —
     # without the seam the pill is uncontrollable and the comparison would be luck.
     net_osd_quiesce() {
-        if ! DBUS_SESSION_BUS_ADDRESS="$BUS_ADDR" qs ipc --any-display call cattinum hideOsd >/dev/null 2>&1; then
-            echo "network mode: 'qs ipc --any-display call cattinum hideOsd' did not reach the UI on the private bus"
+        if ! nested_ipc hideOsd >/dev/null 2>&1; then
+            echo "network mode: 'nested_ipc hideOsd' did not reach the UI on the private bus"
             KEEP_WORK=1
             exit 1
         fi
@@ -1948,8 +2311,8 @@ if [ "${CATTINUM_NESTED_NETWORK:-0}" = "1" ]; then
     net_osd_quiesce
     grim "$WORK/$STEM-net-closed.png" || { echo "network mode: grim on the closed state failed"; KEEP_WORK=1; exit 1; }
     NET_SURF_BEFORE="$(nested_cattinum_surface_count "$(hyprctl -i "$NESTED_IS" -j layers 2>/dev/null)")"
-    if ! DBUS_SESSION_BUS_ADDRESS="$BUS_ADDR" qs ipc --any-display call cattinum togglePanel "$NET_NAME" >/dev/null 2>&1; then
-        echo "network mode: 'qs ipc --any-display call cattinum togglePanel $NET_NAME' did not reach the UI on the private bus"
+    if ! nested_ipc togglePanel "$NET_NAME" >/dev/null 2>&1; then
+        echo "network mode: 'nested_ipc togglePanel $NET_NAME' did not reach the UI on the private bus"
         tail -20 "$PIDDIR/ui.log"
         KEEP_WORK=1
         exit 1
@@ -1958,7 +2321,7 @@ if [ "${CATTINUM_NESTED_NETWORK:-0}" = "1" ]; then
     net_osd_quiesce
     grim "$WORK/$STEM-net-open.png" || { echo "network mode: grim on the open state failed"; KEEP_WORK=1; exit 1; }
     NET_SURF_MID="$(nested_cattinum_surface_count "$(hyprctl -i "$NESTED_IS" -j layers 2>/dev/null)")"
-    if ! DBUS_SESSION_BUS_ADDRESS="$BUS_ADDR" qs ipc --any-display call cattinum togglePanel "$NET_NAME" >/dev/null 2>&1; then
+    if ! nested_ipc togglePanel "$NET_NAME" >/dev/null 2>&1; then
         echo "network mode: the second toggle (close) did not reach the UI on the private bus"
         KEEP_WORK=1
         exit 1
@@ -2025,7 +2388,7 @@ if [ "${CATTINUM_NESTED_NETWORK:-0}" = "1" ]; then
             printf '%-24s %s\n' 'decisive check:' "'cattinum panel: open/close $NET_NAME' in ui.log (open $NET_OPEN_BEFORE → $NET_OPEN_AFTER, close $NET_CLOSE_BEFORE → $NET_CLOSE_AFTER) — the toggle reached the registry, not a stray surface"
             printf '%-24s %s\n' 'compositor surfaces:' "cattinum layer surfaces $NET_SURF_BEFORE (closed) → $NET_SURF_MID (open) → $NET_SURF_AFTER (restored) — corroboration only, the log lines are decisive"
             printf '%-24s %s\n' 'clock frozen:' "CATTINUM_UI_TICK_MS=$CATTINUM_UI_TICK_MS — closed/restored are byte-comparable; the diff is the card, not a ticking clock"
-            printf '%-24s %s\n' 'osd note:' "each grab is preceded by 'qs ipc call cattinum hideOsd' (the OSD seam) — the OSD pill is a wall-clock transient this scene does not own; quiescing it keeps the byte comparison about the panel, not a fading overlay"
+            printf '%-24s %s\n' 'osd note:' "each grab is preceded by 'qs ipc --pid "$(cat "$PIDDIR/ui.pid")" call cattinum hideOsd' (the OSD seam) — the OSD pill is a wall-clock transient this scene does not own; quiescing it keeps the byte comparison about the panel, not a fading overlay"
             printf '%-24s %s\n' 'ap note:' "the open frame is the panel's honest reading of this session's wifi (device-less or AP-less sessions paint the truthful empty line); no AP was invented for this capture"
             printf '%-24s %s\n' 'lifecycle note:' "nested proves the surface paints and leaves via the registry; that the refresh timer is start/stop-scoped to open/close is proven by the shell panel lifecycle log lines above, not by a frame"
             printf '%-24s %s\n' 'hover/focus/roaming (Human AC):' "this run is headless — it never presses a key or injects a pointer; judge hover/pressed/focus-visible, the insensitive radio and real AP roaming on the live session"
@@ -2062,8 +2425,8 @@ if [ "${CATTINUM_NESTED_CLIP:-0}" = "1" ]; then
     CLIP_OPEN_BEFORE="$(grep -ac "cattinum panel: open clipboard" "$PIDDIR/ui.log" 2>/dev/null || true)"
     CLIP_OPEN_BEFORE="${CLIP_OPEN_BEFORE:-0}"
     # State `empty`: open the panel on the fresh, empty store the daemon started with.
-    if ! DBUS_SESSION_BUS_ADDRESS="$BUS_ADDR" qs ipc --any-display call cattinum togglePanel clipboard >/dev/null 2>&1; then
-        echo "clip mode: 'qs ipc --any-display call cattinum togglePanel clipboard' did not reach the UI on the private bus"
+    if ! nested_ipc togglePanel clipboard >/dev/null 2>&1; then
+        echo "clip mode: 'nested_ipc togglePanel clipboard' did not reach the UI on the private bus"
         echo "          (the panel registers only behind CATTINUM_CLIPBOARD, which this run exported)"
         tail -20 "$PIDDIR/ui.log"
         KEEP_WORK=1
@@ -2150,8 +2513,8 @@ if [ "${CATTINUM_NESTED_LAUNCHER:-0}" = "1" ]; then
     LAUNCH_OPEN_BEFORE="${LAUNCH_OPEN_BEFORE:-0}"
     # State `idle`: open the panel on an empty query. App rows render from the dock's own
     # AstalApps list; the file list is empty and no scan runs (the "idle stays off the filesystem" AC).
-    if ! DBUS_SESSION_BUS_ADDRESS="$BUS_ADDR" qs ipc --any-display call cattinum togglePanel launcher >/dev/null 2>&1; then
-        echo "launcher mode: 'qs ipc --any-display call cattinum togglePanel launcher' did not reach the UI on the private bus"
+    if ! nested_ipc togglePanel launcher >/dev/null 2>&1; then
+        echo "launcher mode: 'nested_ipc togglePanel launcher' did not reach the UI on the private bus"
         tail -20 "$PIDDIR/ui.log"
         KEEP_WORK=1
         exit 1
@@ -2159,7 +2522,7 @@ if [ "${CATTINUM_NESTED_LAUNCHER:-0}" = "1" ]; then
     sleep 2
     nested_grim "$WORK/$STEM-launcher-idle.png" || { echo "launcher mode: grim on idle failed"; KEEP_WORK=1; exit 1; }
     # State `query`: drive the seam so the open panel types the fixture term and asks the daemon.
-    LAUNCH_REPLY="$(DBUS_SESSION_BUS_ADDRESS="$BUS_ADDR" qs ipc --any-display call cattinum launcher cattinum 2>/dev/null || true)"
+    LAUNCH_REPLY="$(nested_ipc launcher cattinum 2>/dev/null || true)"
     LAUNCH_KIND="$(nested_launcher_reply_of "$LAUNCH_REPLY")"
     sleep 1.4
     nested_grim "$WORK/$STEM-launcher-query.png" || { echo "launcher mode: grim on query failed"; KEEP_WORK=1; exit 1; }
@@ -2228,8 +2591,8 @@ fi
 if [ "${CATTINUM_NESTED_CALENDAR:-0}" = "1" ]; then
     CAL_OPEN_BEFORE="$(grep -ac "cattinum panel: open calendar" "$PIDDIR/ui.log" 2>/dev/null || true)"
     CAL_OPEN_BEFORE="${CAL_OPEN_BEFORE:-0}"
-    if ! DBUS_SESSION_BUS_ADDRESS="$BUS_ADDR" qs ipc --any-display call cattinum togglePanel calendar >/dev/null 2>&1; then
-        echo "calendar mode: 'qs ipc --any-display call cattinum togglePanel calendar' did not reach the UI on the private bus"
+    if ! nested_ipc togglePanel calendar >/dev/null 2>&1; then
+        echo "calendar mode: 'nested_ipc togglePanel calendar' did not reach the UI on the private bus"
         tail -20 "$PIDDIR/ui.log"
         KEEP_WORK=1
         exit 1
@@ -2237,7 +2600,7 @@ if [ "${CATTINUM_NESTED_CALENDAR:-0}" = "1" ]; then
     sleep 2
     nested_grim "$WORK/$STEM-calendar-month.png" || { echo "calendar mode: grim on month failed"; KEEP_WORK=1; exit 1; }
     # Drive the seam so the already-open panel moves one month forward.
-    CAL_REPLY="$(DBUS_SESSION_BUS_ADDRESS="$BUS_ADDR" qs ipc --any-display call cattinum calendar 1 2>/dev/null || true)"
+    CAL_REPLY="$(nested_ipc calendar 1 2>/dev/null || true)"
     CAL_KIND="$(nested_calendar_reply_of "$CAL_REPLY")"
     sleep 1.2
     nested_grim "$WORK/$STEM-calendar-next.png" || { echo "calendar mode: grim on next failed"; KEEP_WORK=1; exit 1; }
@@ -2301,8 +2664,8 @@ fi
 if [ "${CATTINUM_NESTED_RUNNER:-0}" = "1" ]; then
     RUN_OPEN_BEFORE="$(grep -ac "cattinum panel: open runner" "$PIDDIR/ui.log" 2>/dev/null || true)"
     RUN_OPEN_BEFORE="${RUN_OPEN_BEFORE:-0}"
-    if ! DBUS_SESSION_BUS_ADDRESS="$BUS_ADDR" qs ipc --any-display call cattinum togglePanel runner >/dev/null 2>&1; then
-        echo "runner mode: 'qs ipc --any-display call cattinum togglePanel runner' did not reach the UI on the private bus"
+    if ! nested_ipc togglePanel runner >/dev/null 2>&1; then
+        echo "runner mode: 'nested_ipc togglePanel runner' did not reach the UI on the private bus"
         tail -20 "$PIDDIR/ui.log"
         KEEP_WORK=1
         exit 1
@@ -2312,12 +2675,12 @@ if [ "${CATTINUM_NESTED_RUNNER:-0}" = "1" ]; then
     # A half-typed allowlisted stem: the resolver refuses it (it is not a command), but suggestFor
     # narrows the list to the single entry it prefixes — the frame proves the filter is driven by the
     # input, not a static list. Nothing dispatches, so this is safe to type on a real session.
-    RUN_PRE_REPLY="$(DBUS_SESSION_BUS_ADDRESS="$BUS_ADDR" qs ipc --any-display call cattinum runner ki 2>/dev/null || true)"
+    RUN_PRE_REPLY="$(nested_ipc runner ki 2>/dev/null || true)"
     RUN_PRE_KIND="$(nested_runner_reply_of "$RUN_PRE_REPLY")"
     sleep 1.2
     nested_grim "$WORK/$STEM-runner-prefix.png" || { echo "runner mode: grim on prefix failed"; KEEP_WORK=1; exit 1; }
     # Then a command outside the allowlist. The word is the witness; nothing dispatches.
-    RUN_REPLY="$(DBUS_SESSION_BUS_ADDRESS="$BUS_ADDR" qs ipc --any-display call cattinum runner htop 2>/dev/null || true)"
+    RUN_REPLY="$(nested_ipc runner htop 2>/dev/null || true)"
     RUN_KIND="$(nested_runner_reply_of "$RUN_REPLY")"
     sleep 1.2
     nested_grim "$WORK/$STEM-runner-blocked.png" || { echo "runner mode: grim on blocked failed"; KEEP_WORK=1; exit 1; }
@@ -2402,8 +2765,8 @@ if [ "${CATTINUM_NESTED_SHOT:-0}" = "1" ]; then
     SHOT_WIT_BEFORE="${SHOT_WIT_BEFORE:-0}"
     SHOT_OPEN_BEFORE="$(grep -ac 'cattinum panel: open screenshot' "$PIDDIR/ui.log" 2>/dev/null || true)"
     SHOT_OPEN_BEFORE="${SHOT_OPEN_BEFORE:-0}"
-    if ! DBUS_SESSION_BUS_ADDRESS="$BUS_ADDR" qs ipc --any-display call cattinum togglePanel screenshot >/dev/null 2>&1; then
-        echo "shot mode: 'qs ipc --any-display call cattinum togglePanel screenshot' did not reach the UI on the private bus"
+    if ! nested_ipc togglePanel screenshot >/dev/null 2>&1; then
+        echo "shot mode: 'nested_ipc togglePanel screenshot' did not reach the UI on the private bus"
         tail -20 "$PIDDIR/ui.log"
         KEEP_WORK=1
         exit 1
@@ -2411,12 +2774,12 @@ if [ "${CATTINUM_NESTED_SHOT:-0}" = "1" ]; then
     sleep 2
     # State `select`: the band, through the widget's own `select` hook — the one a drag-end calls.
     # A refusal means the registry never built the panel, so nothing below has a subject.
-    SHOT_SEL_REPLY="$(DBUS_SESSION_BUS_ADDRESS="$BUS_ADDR" qs ipc --any-display call cattinum screenshot "rect $SHOT_X $SHOT_Y $SHOT_W $SHOT_H" 2>/dev/null || true)"
+    SHOT_SEL_REPLY="$(nested_ipc screenshot "rect $SHOT_X $SHOT_Y $SHOT_W $SHOT_H" 2>/dev/null || true)"
     SHOT_SEL_KIND="$(nested_shot_step_of "$SHOT_SEL_REPLY")"
     sleep 1
     nested_grim "$WORK/$STEM-select.png" || { echo "shot mode: grim on the band failed"; KEEP_WORK=1; exit 1; }
     # State `saved`: the release. Asserted on the file, not on the seam's word.
-    SHOT_CAP_REPLY="$(DBUS_SESSION_BUS_ADDRESS="$BUS_ADDR" qs ipc --any-display call cattinum screenshot capture 2>/dev/null || true)"
+    SHOT_CAP_REPLY="$(nested_ipc screenshot capture 2>/dev/null || true)"
     SHOT_CAP_KIND="$(nested_shot_step_of "$SHOT_CAP_REPLY")"
     SHOT_NAME=""
     SHOT_PX=""
@@ -2568,8 +2931,8 @@ $pid" ;; esac
     # same quiesce the network mode uses runs before every grab, so the only author of a
     # before↔after-close diff is the toast (and the only author of fading↔stack is the ramp).
     notif_osd_quiesce() {
-        if ! DBUS_SESSION_BUS_ADDRESS="$BUS_ADDR" qs ipc --any-display call cattinum hideOsd >/dev/null 2>&1; then
-            echo "notif mode: 'qs ipc --any-display call cattinum hideOsd' did not reach the UI on the private bus"
+        if ! nested_ipc hideOsd >/dev/null 2>&1; then
+            echo "notif mode: 'nested_ipc hideOsd' did not reach the UI on the private bus"
             KEEP_WORK=1
             exit 1
         fi
@@ -2707,8 +3070,8 @@ fi
 # fails closed otherwise. No device moves: the value is osdPreviewView's own, rendered
 # through the same volumeOsd/brightnessOsd the live signals call.
 if [ "${CATTINUM_NESTED_OSD:-0}" = "1" ]; then
-    if ! DBUS_SESSION_BUS_ADDRESS="$BUS_ADDR" qs ipc --any-display call cattinum hideOsd >/dev/null 2>&1; then
-        echo "osd mode: 'qs ipc --any-display call cattinum hideOsd' did not reach the UI on the private bus"
+    if ! nested_ipc hideOsd >/dev/null 2>&1; then
+        echo "osd mode: 'nested_ipc hideOsd' did not reach the UI on the private bus"
         tail -20 "$PIDDIR/ui.log"
         exit 1
     fi
@@ -2716,8 +3079,8 @@ if [ "${CATTINUM_NESTED_OSD:-0}" = "1" ]; then
     grim "$WORK/$STEM-osd-hidden.png" || { echo "osd mode: grim on the hidden state failed"; exit 1; }
 
     for ch in volume brightness; do
-        if ! DBUS_SESSION_BUS_ADDRESS="$BUS_ADDR" qs ipc --any-display call cattinum osd "$ch" >/dev/null 2>&1; then
-            echo "osd mode: 'qs ipc call cattinum osd $ch' did not reach the UI on the private bus"
+        if ! nested_ipc osd "$ch" >/dev/null 2>&1; then
+            echo "osd mode: 'qs ipc --pid "$(cat "$PIDDIR/ui.pid")" call cattinum osd $ch' did not reach the UI on the private bus"
             tail -20 "$PIDDIR/ui.log"
             exit 1
         fi
@@ -2735,7 +3098,7 @@ if [ "${CATTINUM_NESTED_OSD:-0}" = "1" ]; then
     # (no plate is left mounted at zero opacity — the ghost this law is written against).
     OSD_FADE_S=$(( (1500 + CATTINUM_EXIT_MS / 2) / 1000 ))
     OSD_SETTLE_S=$(( CATTINUM_EXIT_MS / 1000 + 2 - OSD_FADE_S ))
-    if ! DBUS_SESSION_BUS_ADDRESS="$BUS_ADDR" qs ipc --any-display call cattinum osd volume >/dev/null 2>&1; then
+    if ! nested_ipc osd volume >/dev/null 2>&1; then
         echo "osd mode: the exit-ramp preview did not reach the UI on the private bus"
         tail -20 "$PIDDIR/ui.log"
         exit 1
@@ -3102,9 +3465,10 @@ if [ "${CATTINUM_NESTED_TRAY_MENU:-0}" = "1" ]; then
 
     # Drive the seam: pop the menu for the stub item. The reply is the machine claim — `tray menu n`
 # with n ≥ 1 means menu_model arrived populated. Classified on words, not the exit code.
+# with n ≥ 1 means the item menu arrived populated. Classified on words, not the exit code.
     MENU_BEFORE="$(grep -ac "cattinum tray: menu $TRAY_SNI_ID " "$PIDDIR/ui.log" 2>/dev/null || true)"
     MENU_BEFORE="${MENU_BEFORE:-0}"
-    TM_REPLY="$(DBUS_SESSION_BUS_ADDRESS="$BUS_ADDR" qs ipc --any-display call cattinum trayMenu "$TRAY_SNI_ID" 2>/dev/null || true)"
+    TM_REPLY="$(nested_ipc trayMenu "$TRAY_SNI_ID" 2>/dev/null || true)"
     TM_KIND="$(nested_tray_reply_of "$TM_REPLY")"
     TM_COUNT="${TM_REPLY#tray menu }"
     sleep 1.2
@@ -3147,7 +3511,7 @@ if [ "${CATTINUM_NESTED_TRAY_MENU:-0}" = "1" ]; then
 # surface close() itself cannot reach (a Gtk popover, not an Astal.Window).
     DISMISS_BEFORE="$(grep -ac "cattinum tray: dismissed " "$PIDDIR/ui.log" 2>/dev/null || true)"
     DISMISS_BEFORE="${DISMISS_BEFORE:-0}"
-    DBUS_SESSION_BUS_ADDRESS="$BUS_ADDR" qs ipc --any-display call cattinum togglePanel syspanel >/dev/null 2>&1 || true
+    nested_ipc togglePanel syspanel >/dev/null 2>&1 || true
     sleep 1
     DISMISS_AFTER="$(grep -ac "cattinum tray: dismissed " "$PIDDIR/ui.log" 2>/dev/null || true)"
     DISMISS_AFTER="${DISMISS_AFTER:-0}"
@@ -3238,14 +3602,13 @@ fi
 # Scene 1: the hidden-window budget. A panel's window is built on its first
 # open, so "the cost of every hidden panel" only exists once each panel
 # has been materialised and hidden again. The roster is read from the running UI
-# (`qs ipc --any-display call cattinum panels`), never from a list duplicated in this script: a
+# (`nested_ipc panels`), never from a list duplicated in this script: a
 # copy would keep reporting a full scene after a stage added a window nobody
 # cycles. Every name must log exactly one open and one close, and the compositor
 # must count the same cattinum surfaces it did before the cycle — otherwise the
 # session tools/perf.sh measures is not the scene the ledger claims.
 if [ "${CATTINUM_NESTED_PERF_HIDDEN:-0}" = "1" ]; then
-    PANELS_REPLY="$(DBUS_SESSION_BUS_ADDRESS="$BUS_ADDR" timeout 10 \
-        qs ipc --any-display call cattinum panels 2>/dev/null)"
+    PANELS_REPLY="$(nested_ipc_bound 10 panels 2>/dev/null)"
     if ! PANEL_NAMES="$(nested_panel_names_of "$PANELS_REPLY")"; then
         echo "hidden scene: the UI did not report a panel roster (reply was: '${PANELS_REPLY:-<empty>}')"
         echo "          nothing is published — a scene measured over zero windows is not the S2 budget."
@@ -3261,15 +3624,13 @@ if [ "${CATTINUM_NESTED_PERF_HIDDEN:-0}" = "1" ]; then
         # Two toggles per panel, each bounded: the first maps the window, the
         # second hides it. A request that does not come back is the run failing,
         # not a panel being skipped.
-        if ! DBUS_SESSION_BUS_ADDRESS="$BUS_ADDR" timeout 10 \
-            qs ipc --any-display call cattinum togglePanel "$PANEL" >/dev/null 2>&1; then
+        if ! nested_ipc_bound 10 togglePanel "$PANEL" >/dev/null 2>&1; then
             echo "hidden scene: toggle $PANEL (open) did not reach the UI on the private bus"
             KEEP_WORK=1
             exit 1
         fi
         sleep 0.4
-        if ! DBUS_SESSION_BUS_ADDRESS="$BUS_ADDR" timeout 10 \
-            qs ipc --any-display call cattinum togglePanel "$PANEL" >/dev/null 2>&1; then
+        if ! nested_ipc_bound 10 togglePanel "$PANEL" >/dev/null 2>&1; then
             echo "hidden scene: toggle $PANEL (close) did not reach the UI on the private bus"
             KEEP_WORK=1
             exit 1
@@ -3312,7 +3673,7 @@ if [ "${CATTINUM_NESTED_PERF_HIDDEN:-0}" = "1" ]; then
     {
         printf 'evidence %s — hidden-window scene (S2 budget, scene 1)\n' "$STEM"
         printf '%-24s %s\n' 'run:' "pid $RUN_ID, commit $COMMIT7, captured $(date +%FT%T%z)"
-        printf '%-24s %s\n' 'roster source:' "qs ipc --any-display call cattinum panels — the UI's own registry, not a list in tools/nested.sh"
+        printf '%-24s %s\n' 'roster source:' "nested_ipc panels — the UI's own registry, not a list in tools/nested.sh"
         printf '%-24s %s\n' 'panels cycled:' "$PANEL_COUNT ($PANEL_LIST) — each opened once, closed once"
         for PANEL in $PANEL_NAMES; do
             printf '%-24s %s\n' "witness $PANEL:" "1 open / 1 close line in ui.log (asserted equal to 1)"

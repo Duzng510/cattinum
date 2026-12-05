@@ -85,7 +85,7 @@ PanelWindow {
     }
     Component.onCompleted: {
         bar.refreshWorkspaces();
-        // Capture seam (nested.sh T030): pop an item's menu by id, the door a
+        // Capture seam (nested.sh): pop an item's menu by id, the door a
         // pointer event cannot provide here. The count comes from the live
         // dbusmenu model, never a hand-typed expectation.
         ShellState.trayHook = function (id) {
@@ -342,7 +342,7 @@ PanelWindow {
                         color: trayArea.containsMouse ? Theme.surface : "transparent"
                         z: -1
                     }
-                    // D-054/T030: an item with a menu opens it on click; a menu-less
+                    // An item with a menu opens it on click; a menu-less
                     // item keeps the plain D-Bus activate. QsMenuAnchor renders the
                     // dbusmenu natively and owns AboutToShow on open.
                     QsMenuAnchor {
@@ -431,6 +431,13 @@ PanelWindow {
                 tip: "Calendar"
                 onClicked: ShellState.togglePanel("calendar", bar.targetScreen)
                 CellText { text: bar.clock; font.bold: true }
+            }
+
+            Cell {
+                clickable: true
+                tip: "Workspace overview"
+                onClicked: ShellState.togglePanel("overview", bar.targetScreen)
+                CellText { text: "▦"; font.pixelSize: Theme.fontTitle }
             }
 
             Cell {
