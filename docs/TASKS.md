@@ -6,3 +6,4 @@ One row per registered task. The ID links branch, commits, PR and task doc. Stat
 | ID | Title | Status | Branch | Landed | Task doc |
 |---|---|---|---|---|---|
 | T001 | Workspace overview foundation | IN PROGRESS | feat/t001-workspace-overview | - | `docs/T001-workspace-overview.md` |
+| T003 | Smart Dock v1 — focus và workspace aware | IN PROGRESS | feat/t003-smart-dock | - | `docs/T003-smart-dock.md` |
