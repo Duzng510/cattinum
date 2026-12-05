@@ -10,12 +10,13 @@ import { formatPercent, formatTime, truncateMiddle } from "./common.mjs"
 
 export const ALWAYS_SHOWN_SLOTS = 4
 export const TITLE_MAX = 48
-/** `AstalTray.Status`: PASSIVE = 0, ACTIVE = 1, NEEDS_ATTENTION = 2. */
+/** Tray item status codes (SNI): PASSIVE = 0, ACTIVE = 1, NEEDS_ATTENTION = 2. */
 export const STATUS_NEEDS_ATTENTION = 2
 export const BATTERY_LOW = 0.2
 export const BATTERY_CRITICAL = 0.05
 
-function isSpecial(workspace) {
+/** The scratch special workspace is not a slot: the bar strip and the overview both hide it. */
+export function isSpecialWorkspace(workspace) {
   return (workspace.name ?? "").startsWith("special:")
 }
 
@@ -25,7 +26,7 @@ function isSpecial(workspace) {
  * strip.
  */
 export function workspacePresentation({ workspaces, focusedId, slots = ALWAYS_SHOWN_SLOTS }) {
-  const real = workspaces.filter(w => !isSpecial(w))
+  const real = workspaces.filter(w => !isSpecialWorkspace(w))
   const byId = new Map(real.map(w => [w.id, w]))
 
   const ids = new Set()

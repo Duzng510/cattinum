@@ -17,15 +17,15 @@ QtObject {
     // Assigned by shell.qml once the Core scope exists.
     property var core: null
 
-    // "" = no popup. Values: media, network, calendar, launcher, clipboard.
+    // "" = no popup. Values: media, network, calendar, launcher, clipboard, overview.
     property string panel: ""
     property var panelScreen: null
 
     // The roster `qs ipc call cattinum panels` answers with, so a measurement
-    // scene never cycles a list that drifted from the shell (nested.sh T018).
+    // scene never cycles a list that drifted from the shell (nested.sh).
     readonly property var panelNames: [
         "syspanel", "quickactions", "network", "media", "launcher",
-        "calendar", "runner", "screenshot", "clipboard",
+        "calendar", "runner", "screenshot", "clipboard", "overview",
     ]
 
     function openPanel(name, screen) {
@@ -75,7 +75,7 @@ QtObject {
         tipScreen = null;
     }
 
-    // At most one tray menu open (D-054): the bar registers its QsMenuAnchor on
+    // At most one tray menu open: the bar registers its QsMenuAnchor on
     // open and clears it on close, and opening any panel pops it back down.
     property var trayMenu: null
 

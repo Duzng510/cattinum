@@ -18,7 +18,7 @@ ShellRoot {
     Component.onCompleted: ShellState.core = coreClient
 
     // The notification surface claims org.freedesktop.Notifications, so like the
-    // AGS van (D-024/D-038) it exists only when the owner opts in for a nested run;
+    // AGS van it exists only when the owner opts in for a nested run;
     // a plain session must never steal the bus name from the real daemon.
     readonly property bool notifdEnabled: (Quickshell.env("CATTINUM_NOTIFD") ?? "") === "1"
 
@@ -36,6 +36,15 @@ ShellRoot {
     Variants {
         model: Quickshell.screens
         ClickAway {
+            required property var modelData
+            targetScreen: modelData
+        }
+    }
+    // Above the click-away sheet: the overview is a fullscreen surface of its own, so
+    // it takes the clicks the smaller panels would hand to that sheet.
+    Variants {
+        model: Quickshell.screens
+        WorkspaceOverview {
             required property var modelData
             targetScreen: modelData
         }

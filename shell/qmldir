@@ -9,6 +9,7 @@ Notifications 1.0 Notifications.qml
 Osd 1.0 Osd.qml
 Tooltip 1.0 Tooltip.qml
 ClickAway 1.0 ClickAway.qml
+WorkspaceOverview 1.0 WorkspaceOverview.qml
 MediaPanel 1.0 MediaPanel.qml
 NetworkPanel 1.0 NetworkPanel.qml
 CalendarPanel 1.0 CalendarPanel.qml

@@ -596,7 +596,10 @@ check_rc "the hermetic bus config still lets our own clients own names" 0 "$?"
 # the fade, and the notif mode quiesces the OSD before each grab, so the count moved 41 → 43.
 # and the four clients of the reduced-motion mode (one `osd hide` quiesce, the two `toggle
 # calendar` frames, one `osd preview volume`), so the count moved 43 → 47.
-check "the private bus address is exported to every client this run starts" 47 \
+# and the two toggles of the overview mode (the `toggle overview` open and the `toggle overview`
+# close — the scene's workspace focus and layer reads go through hyprctl/hl.dsp, not the bus),
+# so the count moved 47 → 49.
+check "the private bus address is exported to every client this run starts" 49 \
     "$(grep -Fc 'DBUS_SESSION_BUS_ADDRESS="$BUS_ADDR"' "$NS")"
 
 # The media panel mode. Static-source guards (the same instrument shape used for
@@ -636,6 +639,32 @@ check "the network mode states no AP was invented for the capture" 0 \
     "$(grep -Fc 'no AP was invented for this capture' "$NS" | awk '{print ($1>=1)?0:1}')"
 check "the network mode quiesces the OSD pill before its byte comparisons" 0 \
     "$(grep -Fc 'net_osd_quiesce' "$NS" | awk '{print ($1>=4)?0:1}')"
+
+# The workspace overview mode. The same static-source guard shape: the mode keys on the
+# registered name `overview`, needs the compositor for its fixture and its level witness, and
+# refuses to publish unless the sheet painted (open ≠ closed), the desktop came back
+# (restored == closed), the surface sat on the overlay level while open and on no level while
+# closed, and the model published exactly once for an unchanged desktop. That last one is the
+# only machine witness AC-10 (the signature gate) can have: a mode that dropped it would let a
+# rebuilding grid pass on frames that look identical.
+check "the overview mode targets the registered overview panel by name" 0 \
+    "$(grep -Fc 'OV_NAME="overview"' "$NS" | awk '{print ($1>=1)?0:1}')"
+check "the overview mode is armed twice: preamble gate and the scene itself" 0 \
+    "$(grep -Fc 'CATTINUM_NESTED_OVERVIEW:-0' "$NS" | awk '{print ($1==2)?0:1}')"
+check "the overview mode requires hyprctl for its fixture and level witness" 0 \
+    "$(grep -Fc 'MISSING hyprctl (the workspace fixture' "$NS" | awk '{print ($1>=1)?0:1}')"
+check "the overview mode refuses to publish when a frame shows no sheet" 0 \
+    "$(grep -Fc 'overview mode: the open frame equals the closed frame' "$NS" | awk '{print ($1>=1)?0:1}')"
+check "the overview mode fails when restored differs from closed" 0 \
+    "$(grep -Fc 'overview mode: the restored frame differs from closed' "$NS" | awk '{print ($1>=1)?0:1}')"
+check "the overview mode reads the overlay level back from the compositor" 0 \
+    "$(grep -Fc 'expected 3 (overlay)' "$NS" | awk '{print ($1>=1)?0:1}')"
+check "the overview mode fails on a surface mapped behind a closed desktop" 0 \
+    "$(grep -Fc 'already reports the surface on level' "$NS" | awk '{print ($1>=1)?0:1}')"
+check "the overview mode needs the empty workspace its card shows" 0 \
+    "$(grep -Fc 'the compositor lists' "$NS" | awk '{print ($1>=1)?0:1}')"
+check "the overview mode pins one publish per unchanged desktop (AC-10)" 0 \
+    "$(grep -Fc 'the signature gate is not holding' "$NS" | awk '{print ($1>=1)?0:1}')"
 VAN_LINE="$(grep -n 'CATTINUM_NOTIFD=1' "$NS" | head -1 | cut -d: -f1)"
 AGS_LINE="$(grep -nF -- 'qs -p "$CATTINUM_UI_DIR"' "$NS" | head -1 | cut -d: -f1)"
 if [ -n "$VAN_LINE" ] && [ -n "$AGS_LINE" ] && [ "$VAN_LINE" -lt "$AGS_LINE" ]; then
