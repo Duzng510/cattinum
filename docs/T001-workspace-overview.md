@@ -1,7 +1,8 @@
 # T001 — Workspace overview foundation
 
-Branch `feat/t001-workspace-overview`. Spec: TASK 1 (Workspace Overview Foundation) — một fullscreen
-overview của các workspace và cửa sổ của chúng, chỉ đọc từ state thật của compositor.
+Branch `feat/t001-workspace-overview`, commit `b28194f`, PR #1. Spec: TASK 1 (Workspace Overview
+Foundation) — một fullscreen overview của các workspace và cửa sổ của chúng, chỉ đọc từ state thật
+của compositor.
 
 ## Phạm vi đã làm
 
