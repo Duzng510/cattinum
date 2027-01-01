@@ -6,7 +6,7 @@ Visual mood board — layout rhythm and spacing only; no files, shaders, fonts o
 
 ## Status
 
-Early scaffold: repository governance, the headless gate, CI and the theme generator (`theme render` / `theme check`). Nothing here is installed on a live session; features land task by task per `docs/SPEC.md` §6.
+Early scaffold: repository governance, the headless gate, CI and the theme generator (`theme render` / `theme check`), which now owns ten files across `hypr/`, `quickshell/theme/` and `terminal/`. Nothing here is installed on a live session; features land task by task per `docs/SPEC.md` §6.
 
 ## Requirements
 
@@ -29,6 +29,7 @@ The repo never writes to a live session. Installation is an explicit owner-run `
 - Hyprland: Lua config under `hypr/` (`hyprland.lua` entry; `config/variables.lua` holds `mainMod`).
 - Theme: one colour source, `theme/catppuccin-mocha.toml`; regenerate with `cargo run --manifest-path core/Cargo.toml -- theme render`, verify with `... -- theme check` (exit `4` when the tree is stale). Generated outputs are listed in `AGENTS.md`.
 - Profile: `hypr/hyprland.lua` reads the active name from `$XDG_STATE_HOME/cattinum/profile` and falls back to `beauty`.
+- Terminal: `terminal/ghostty/config`, `terminal/ghostty/profiles/{beauty,eco}.conf`, `terminal/starship.toml` and `terminal/fastfetch/cattinum.jsonc` are generated from the same source, including the 16-slot ANSI ramp under `[terminal.ansi]`. They stay repo-side: no file here is linked into `$XDG_CONFIG_HOME` yet, and launching ghostty with a profile layer is `scripts/terminal.sh` (T014).
 - Docs: `docs/SPEC.md` (Vietnamese, authoritative, verbatim), `docs/HOUSE_RULES.md` (vibe v1.12, verbatim), `docs/TASKS.md` (registry).
 
 ## Check command

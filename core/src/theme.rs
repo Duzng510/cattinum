@@ -13,6 +13,26 @@ pub const THEME_PATH: &str = "theme/catppuccin-mocha.toml";
 /// The profile names the shell ships; the theme source must carry exactly these.
 pub const PROFILES: [&str; 2] = ["beauty", "eco"];
 
+/// The sixteen terminal colour slots, in the order a terminal numbers them.
+pub const ANSI_SLOTS: [&str; 16] = [
+    "black",
+    "red",
+    "green",
+    "yellow",
+    "blue",
+    "purple",
+    "cyan",
+    "white",
+    "bright_black",
+    "bright_red",
+    "bright_green",
+    "bright_yellow",
+    "bright_blue",
+    "bright_purple",
+    "bright_cyan",
+    "bright_white",
+];
+
 /// Why a theme source could not be turned into a usable `Theme`.
 #[derive(Debug)]
 pub enum ThemeError {
@@ -43,6 +63,7 @@ pub struct Theme {
     pub font: Font,
     pub animation: Animation,
     pub profile: BTreeMap<String, Profile>,
+    pub terminal: Terminal,
 }
 
 #[derive(Deserialize, Debug)]
@@ -143,6 +164,16 @@ pub struct Shadow {
 pub struct Opacity {
     pub active: f64,
     pub inactive: f64,
+}
+
+/// What the terminal trio needs that no other surface does: which palette entry
+/// fills each ANSI slot, and how much air the prompt gets.
+#[derive(Deserialize, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct Terminal {
+    pub padding_x: i64,
+    pub padding_y: i64,
+    pub ansi: BTreeMap<String, String>,
 }
 
 impl Theme {
@@ -301,6 +332,35 @@ impl Theme {
                         "profile.{name} {key} must sit between 0.0 and 1.0"
                     )));
                 }
+            }
+        }
+        if self.terminal.ansi.len() != ANSI_SLOTS.len() {
+            let got: Vec<&str> = self.terminal.ansi.keys().map(String::as_str).collect();
+            return Err(schema(&format!(
+                "terminal.ansi must declare exactly the {} slots ({}), found {}",
+                ANSI_SLOTS.len(),
+                ANSI_SLOTS.join(", "),
+                got.join(", ")
+            )));
+        }
+        for slot in ANSI_SLOTS {
+            let Some(name) = self.terminal.ansi.get(slot) else {
+                return Err(schema(&format!(
+                    "terminal.ansi is missing the slot '{slot}'"
+                )));
+            };
+            if !self.palette.contains_key(name) {
+                return Err(schema(&format!(
+                    "terminal.ansi.{slot} points at palette entry '{name}' which does not exist"
+                )));
+            }
+        }
+        for (name, value) in [
+            ("padding_x", self.terminal.padding_x),
+            ("padding_y", self.terminal.padding_y),
+        ] {
+            if value < 0 {
+                return Err(schema(&format!("terminal.{name} is negative")));
             }
         }
         Ok(())

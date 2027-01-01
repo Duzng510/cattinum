@@ -33,8 +33,18 @@ pub fn outputs(theme: &Theme) -> Result<BTreeMap<String, String>, ThemeError> {
             format!("hypr/config/profiles/{name}.lua"),
             profile_lua(theme, profile)?,
         );
+        files.insert(
+            format!("terminal/ghostty/profiles/{name}.conf"),
+            ghostty_profile(theme, profile)?,
+        );
     }
     files.insert("quickshell/theme/Theme.qml".to_owned(), qml(theme)?);
+    files.insert("terminal/ghostty/config".to_owned(), ghostty(theme)?);
+    files.insert("terminal/starship.toml".to_owned(), starship(theme)?);
+    files.insert(
+        "terminal/fastfetch/cattinum.jsonc".to_owned(),
+        fastfetch(theme)?,
+    );
     Ok(files)
 }
 
@@ -72,21 +82,32 @@ pub fn stale(root: &Path, theme: &Theme) -> Result<Vec<String>, ThemeError> {
             Err(_) => stale.push(path),
         }
     }
-    let profiles = root.join("hypr/config/profiles");
-    if profiles.is_dir() {
-        let entries = fs::read_dir(&profiles)
-            .map_err(|e| ThemeError::Unreadable(format!("hypr/config/profiles: {e}")))?;
+    for (dir, suffix) in [
+        (root.join("hypr/config/profiles"), ".lua"),
+        (root.join("terminal/ghostty/profiles"), ".conf"),
+    ] {
+        if !dir.is_dir() {
+            continue;
+        }
+        let entries = fs::read_dir(&dir)
+            .map_err(|e| ThemeError::Unreadable(format!("{}: {e}", dir.display())))?;
         for entry in entries {
             let path = entry
-                .map_err(|e| ThemeError::Unreadable(format!("hypr/config/profiles: {e}")))?
+                .map_err(|e| ThemeError::Unreadable(format!("{}: {e}", dir.display())))?
                 .path();
             let name = path
                 .file_name()
                 .unwrap_or_default()
                 .to_string_lossy()
                 .into_owned();
-            if name.ends_with(".lua") && !theme::PROFILES.contains(&name.trim_end_matches(".lua")) {
-                stale.push(format!("hypr/config/profiles/{name}"));
+            let Some(stem) = name.strip_suffix(suffix) else {
+                continue;
+            };
+            if !theme::PROFILES.contains(&stem) {
+                stale.push(format!(
+                    "{}/{name}",
+                    dir.strip_prefix(root).unwrap_or(dir.as_path()).display()
+                ));
             }
         }
     }
@@ -290,6 +311,127 @@ fn qml(theme: &Theme) -> Result<String, ThemeError> {
     ));
     lines.push("}".to_owned());
     Ok(joined(lines))
+}
+
+fn ghostty(theme: &Theme) -> Result<String, ThemeError> {
+    let mut lines = banner(theme, "#");
+    lines.extend([
+        format!("font-family = {}", theme.font.mono),
+        format!("font-size = {}", theme.font.mono_size),
+        format!("background = {}", role(theme, "background")?),
+        format!("foreground = {}", role(theme, "text")?),
+        format!("cursor-color = {}", role(theme, "accent")?),
+        format!("selection-background = {}", role(theme, "surface")?),
+        format!("selection-foreground = {}", role(theme, "text")?),
+    ]);
+    for (index, slot) in theme::ANSI_SLOTS.iter().enumerate() {
+        let name = theme.terminal.ansi.get(*slot).ok_or_else(|| {
+            ThemeError::Schema(format!("terminal.ansi is missing the slot '{slot}'"))
+        })?;
+        lines.push(format!(
+            "palette = {index}={}",
+            palette_hex(theme, slot, name)?
+        ));
+    }
+    lines.extend([
+        format!("window-padding-x = {}", theme.terminal.padding_x),
+        format!("window-padding-y = {}", theme.terminal.padding_y),
+    ]);
+    Ok(joined(lines))
+}
+
+fn ghostty_profile(theme: &Theme, profile: &theme::Profile) -> Result<String, ThemeError> {
+    let mut lines = banner(theme, "#");
+    lines.push(format!(
+        "background-opacity = {}",
+        number(profile.opacity.active)
+    ));
+    Ok(joined(lines))
+}
+
+/// The prompt reads colours by role, never by hand: the palette block this emits is
+/// `[semantic]` spelled out, so a role change here is the only way to move a colour.
+fn starship(theme: &Theme) -> Result<String, ThemeError> {
+    let mut lines = banner(theme, "#");
+    lines.extend([
+        "palette = \"cattinum\"".to_owned(),
+        "add_newline = false".to_owned(),
+        "format = \"$directory$git_branch$git_status$line_break$character\"".to_owned(),
+        String::new(),
+        "[palettes.cattinum]".to_owned(),
+    ]);
+    for (role_name, entry) in &theme.semantic {
+        lines.push(format!(
+            "{role_name} = \"{}\"",
+            palette_hex(theme, role_name, entry)?
+        ));
+    }
+    lines.extend([
+        String::new(),
+        "[directory]".to_owned(),
+        "style = \"fg:cattinum.accent_alt bg:cattinum.surface\"".to_owned(),
+        String::new(),
+        "[git_branch]".to_owned(),
+        "symbol = \"git\"".to_owned(),
+        "style = \"fg:cattinum.accent\"".to_owned(),
+        String::new(),
+        "[git_status]".to_owned(),
+        "style = \"fg:cattinum.danger\"".to_owned(),
+        String::new(),
+        "[character]".to_owned(),
+        "success_symbol = \"[>](fg:cattinum.success)\"".to_owned(),
+        "error_symbol = \"[>](fg:cattinum.danger)\"".to_owned(),
+    ]);
+    Ok(joined(lines))
+}
+
+fn fastfetch(theme: &Theme) -> Result<String, ThemeError> {
+    let mut lines = banner(theme, "//");
+    lines.extend([
+        "{".to_owned(),
+        "    \"type\": \"json\",".to_owned(),
+        "    \"color\": {".to_owned(),
+        "        \"title\": {".to_owned(),
+        format!("            \"user\": \"{}\",", role(theme, "accent")?),
+        format!("            \"host\": \"{}\",", role(theme, "accent_alt")?),
+        format!("            \"domain\": \"{}\"", role(theme, "accent_alt")?),
+        "        },".to_owned(),
+        format!("        \"separator\": \"{}\"", role(theme, "overlay")?),
+        "    },".to_owned(),
+        "    \"modules\": [".to_owned(),
+        "        \"title\",".to_owned(),
+        "        \"break\",".to_owned(),
+        "        \"os\",".to_owned(),
+        "        \"kernel\",".to_owned(),
+        "        \"uptime\",".to_owned(),
+        "        \"shell\",".to_owned(),
+        "        \"memory\",".to_owned(),
+        "        { \"type\": \"disk\", \"show\": \"/\" },".to_owned(),
+        "        { \"type\": \"colors\", \"detection_method\": \"none\" }".to_owned(),
+        "    ]".to_owned(),
+        "}".to_owned(),
+    ]);
+    Ok(joined(lines))
+}
+
+fn role(theme: &Theme, role: &str) -> Result<String, ThemeError> {
+    let entry = theme
+        .semantic
+        .get(role)
+        .ok_or_else(|| ThemeError::Schema(format!("semantic.{role} is missing")))?;
+    theme
+        .palette
+        .get(entry)
+        .cloned()
+        .ok_or_else(|| ThemeError::Schema(format!("palette entry '{entry}' is missing")))
+}
+
+fn palette_hex(theme: &Theme, what: &str, entry: &str) -> Result<String, ThemeError> {
+    theme.palette.get(entry).cloned().ok_or_else(|| {
+        ThemeError::Schema(format!(
+            "{what} points at palette entry '{entry}' which does not exist"
+        ))
+    })
 }
 
 fn joined(lines: Vec<String>) -> String {

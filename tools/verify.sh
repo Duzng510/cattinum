@@ -468,7 +468,7 @@ check_no_polling() {
 # ---- Rust · theme · host tools ----
 
 CORE_MANIFEST="core/Cargo.toml"
-GENERATED_FILES="hypr/config/animations.lua hypr/config/appearance.lua hypr/config/profiles/beauty.lua hypr/config/profiles/eco.lua quickshell/theme/Theme.qml"
+GENERATED_FILES="hypr/config/animations.lua hypr/config/appearance.lua hypr/config/profiles/beauty.lua hypr/config/profiles/eco.lua quickshell/theme/Theme.qml terminal/fastfetch/cattinum.jsonc terminal/ghostty/config terminal/ghostty/profiles/beauty.conf terminal/ghostty/profiles/eco.conf terminal/starship.toml"
 
 # `cargo` carries no "Applies when" clause in the spec's skip table, so once its owning row is
 # open a missing toolchain is a FAIL rather than a silent green.
@@ -500,6 +500,8 @@ theme_check_at() {
   theme_run check "$root"
 }
 
+# A throwaway tree holding only the theme source. It fills a sandbox that has none yet, so a caller
+# that plants a mutated source on purpose keeps it; a row that must start clean clears its sandboxes.
 theme_seed_sandbox() {
   local sb="$1"
   [ -f "$sb/theme/catppuccin-mocha.toml" ] && return 0
@@ -582,6 +584,7 @@ check_render_byte_stable_impl() {
 }
 
 check_render_byte_stable() {
+  rm -rf -- "$OUT/render-a" "$OUT/render-b"
   check_render_byte_stable_impl
 }
 
@@ -678,6 +681,153 @@ check_hyprland_verify_config() {
   check_hyprland_verify_impl
 }
 
+# ---- terminal trio + Vietnamese font coverage ----
+
+TRIO_GHOSTTY_FILES="terminal/ghostty/config terminal/ghostty/profiles/beauty.conf terminal/ghostty/profiles/eco.conf"
+TRIO_STARSHIP_FILE="terminal/starship.toml"
+TRIO_FASTFETCH_FILE="terminal/fastfetch/cattinum.jsonc"
+
+# The host tools read user configuration of their own, and the repo is not that user's rice, so
+# every probe runs against a throwaway HOME/XDG tree with nothing inherited from the session.
+trio_run() {
+  local sb="$1"
+  shift
+  rm -rf -- "$sb"
+  mkdir -p "$sb/home/.config" "$sb/home/.local/share" "$sb/home/.cache" "$sb/home/.local/state" "$sb/runtime"
+  env -i \
+    PATH="$PATH" \
+    HOME="$sb/home" \
+    XDG_CONFIG_HOME="$sb/home/.config" \
+    XDG_DATA_HOME="$sb/home/.local/share" \
+    XDG_CACHE_HOME="$sb/home/.cache" \
+    XDG_STATE_HOME="$sb/home/.local/state" \
+    XDG_RUNTIME_DIR="$sb/runtime" \
+    "$@"
+}
+
+check_terminal_trio_impl() {
+  local root="${1:-.}" base sb f out rc m declared avail
+  local measured=() absent=() problems=()
+  base="$(cd "$root" 2>/dev/null && pwd)" || { printf 'no tree at %s\n' "$root"; return 1; }
+  sb="$OUT/terminal-trio"
+  for f in $TRIO_GHOSTTY_FILES "$TRIO_STARSHIP_FILE" "$TRIO_FASTFETCH_FILE"; do
+    [ -s "$base/$f" ] || problems+=("generated terminal file missing: $f")
+  done
+  if [ ${#problems[@]} -gt 0 ]; then
+    printf '%s\n' "${problems[*]}"
+    return 1
+  fi
+
+  if command -v ghostty >/dev/null 2>&1; then
+    measured+=(ghostty)
+    for f in $TRIO_GHOSTTY_FILES; do
+      out="$(trio_run "$sb" ghostty +validate-config --config-file="$base/$f" 2>&1)"
+      rc=$?
+      # A key the validator does not know prints a line and still exits 0, so any output is a rejection.
+      if [ "$rc" -ne 0 ] || [ -n "$out" ]; then
+        problems+=("ghostty rejected $f: $(brief "$out")")
+      fi
+    done
+  else
+    absent+=(ghostty)
+  fi
+
+  if command -v starship >/dev/null 2>&1; then
+    measured+=(starship)
+    out="$(trio_run "$sb" env STARSHIP_CONFIG="$base/$TRIO_STARSHIP_FILE" starship module directory 2>&1)"
+    rc=$?
+    # starship exits 0 whatever the config holds and writes its complaint to stderr instead.
+    if [ "$rc" -ne 0 ] || printf '%s' "$out" | grep -qiE 'unable to parse|could not find color palette'; then
+      problems+=("starship refused $TRIO_STARSHIP_FILE: $(brief "$out")")
+    fi
+  else
+    absent+=(starship)
+  fi
+
+  if command -v fastfetch >/dev/null 2>&1; then
+    measured+=(fastfetch)
+    # An unknown module name is dropped without a word, so the module list is the only place
+    # the miss surfaces. "json" is the config's own document type, not a module.
+    avail="$(trio_run "$sb" fastfetch --list-modules 2>&1 \
+      | sed -n 's/^[[:space:]]*[0-9]*)[[:space:]]*\([A-Za-z]*\).*/\1/p' | tr 'A-Z' 'a-z')"
+    declared="$(sed -n 's/.*"type"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p
+      s/^[[:space:]]*"\([^"]*\)"[[:space:]]*,*[[:space:]]*$/\1/p' "$base/$TRIO_FASTFETCH_FILE" \
+      | grep -v '^json$' | sort -u)"
+    for m in $declared; do
+      printf '%s\n' "$avail" | grep -qx "$m" \
+        || problems+=("fastfetch has no module \"$m\" that $TRIO_FASTFETCH_FILE declares")
+    done
+    out="$(trio_run "$sb" fastfetch --config "$base/$TRIO_FASTFETCH_FILE" 2>&1)"
+    rc=$?
+    [ "$rc" -eq 0 ] || problems+=("fastfetch exited $rc on $TRIO_FASTFETCH_FILE: $(brief "$out")")
+  else
+    absent+=(fastfetch)
+  fi
+
+  if [ ${#problems[@]} -gt 0 ]; then
+    printf '%s\n' "${problems[*]}"
+    return 1
+  fi
+  if [ ${#measured[@]} -eq 0 ]; then
+    printf 'no terminal host tool on PATH (ghostty, starship, fastfetch)\n'
+    return 2
+  fi
+  if [ ${#absent[@]} -gt 0 ]; then
+    printf 'measured %s; not measured: %s absent from PATH\n' "${measured[*]}" "${absent[*]}"
+    return 2
+  fi
+  printf 'ghostty validates the base config and both profiles, starship parses its config, fastfetch runs and knows every declared module\n'
+  return 0
+}
+
+check_terminal_trio() {
+  check_terminal_trio_impl .
+}
+
+# Which families the shell must be able to spell is a theme decision; whether they can is a host fact.
+theme_font_families() {
+  local root="$1"
+  sed -n 's/^ui = "\([^"]*\)"$/\1/p; s/^mono = "\([^"]*\)"$/\1/p' "$root/theme/catppuccin-mocha.toml" \
+    | awk 'NF && !seen[$0]++ {print}'
+}
+
+check_fonts_vietnamese_impl() {
+  local root="${1:-.}" fam
+  local declared=() missing=() uncovered=()
+  if ! command -v fc-list >/dev/null 2>&1; then
+    printf 'fc-list is not on PATH\n'
+    return 2
+  fi
+  while IFS= read -r fam; do
+    declared+=("$fam")
+  done < <(theme_font_families "$root")
+  if [ ${#declared[@]} -eq 0 ]; then
+    printf 'the theme source declares no font family, so nothing can be checked\n'
+    return 1
+  fi
+  for fam in "${declared[@]}"; do
+    if [ -z "$(fc-list ":family=$fam" 2>/dev/null)" ]; then
+      missing+=("$fam")
+    elif [ -z "$(fc-list ":lang=vi:family=$fam" 2>/dev/null)" ]; then
+      uncovered+=("$fam")
+    fi
+  done
+  if [ ${#uncovered[@]} -gt 0 ]; then
+    printf 'font family installed without Vietnamese coverage: %s\n' "${uncovered[*]}"
+    return 1
+  fi
+  if [ ${#missing[@]} -gt 0 ]; then
+    printf 'font family not installed: %s\n' "${missing[*]}"
+    return 2
+  fi
+  printf 'fontconfig reports Vietnamese coverage for %s\n' "${declared[*]}"
+  return 0
+}
+
+check_fonts_vietnamese() {
+  check_fonts_vietnamese_impl .
+}
+
 # One throwaway crate per cargo break fixture, with the repo root's siblings so the
 # path-dependent tests of the real crate still pass inside it.
 break_clone_crate() {
@@ -686,7 +836,7 @@ break_clone_crate() {
   mkdir -p "$base/core"
   cp core/Cargo.toml core/Cargo.lock "$base/core/"
   cp -r core/src core/tests "$base/core/"
-  cp -r theme hypr quickshell "$base/"
+  cp -r theme hypr quickshell terminal "$base/"
   printf '%s' "${base#"$ROOT"/}/core"
 }
 
@@ -729,8 +879,8 @@ add_spec "Rust · theme · host tools" "render byte-stable" "T003" check_render_
 add_spec "Rust · theme · host tools" "generated-in-sync" "T003" check_generated_in_sync
 add_spec "Rust · theme · host tools" "theme check" "T003" check_theme_check
 add_spec "Rust · theme · host tools" "hyprland-verify-config" "T003" check_hyprland_verify_config
-add_spec "Rust · theme · host tools" "terminal trio" "T004" check_unimplemented
-add_spec "Rust · theme · host tools" "fonts-vietnamese" "T004" check_unimplemented
+add_spec "Rust · theme · host tools" "terminal trio" "T004" check_terminal_trio
+add_spec "Rust · theme · host tools" "fonts-vietnamese" "T004" check_fonts_vietnamese
 
 add_spec "Core IPC + lifecycle" "daemon lifecycle" "T006" check_unimplemented
 add_spec "Core IPC + lifecycle" "IPC client" "T009" check_unimplemented
@@ -759,7 +909,7 @@ break_supported() {
     "docs map"|tooling-audit|no-polling) return 0 ;;
     cargo-fmt|cargo-clippy|cargo-test) return 0 ;;
     "render byte-stable"|generated-in-sync|"theme check") return 0 ;;
-    hyprland-verify-config) return 0 ;;
+    hyprland-verify-config|"terminal trio"|fonts-vietnamese) return 0 ;;
   esac
   return 1
 }
@@ -876,6 +1026,52 @@ break_eval() {
       sed -i 's/^        border_size = 2,$/        border_size = 2,\n        total_nonsense_key = 1,/' "$sb/hypr/config/appearance.lua"
       grep -q total_nonsense_key "$sb/hypr/config/appearance.lua" || { echo "break fixture did not plant the unknown key"; exit 1; }
       check_hyprland_verify_impl "$sb/hypr/hyprland.lua"
+      ;;
+    "terminal trio")
+      local sb="$OUT/break/trio-tree" missing=() b
+      for b in ghostty starship fastfetch; do
+        command -v "$b" >/dev/null 2>&1 || missing+=("$b")
+      done
+      if [ ${#missing[@]} -gt 0 ]; then
+        printf '%s absent: the planted faults cannot be measured\n' "${missing[*]}"
+        return 1
+      fi
+      rm -rf -- "$sb"
+      mkdir -p "$sb"
+      cp -r terminal "$sb/terminal"
+      # One fault per tool, each in the shape that tool reports without failing its exit code:
+      # ghostty prints a line and exits 0, starship warns on stderr and exits 0, fastfetch drops
+      # the module and exits 0. A fixture that only watched exit codes would stay green on all three.
+      printf 'total_nonsense_key = 1\n' >> "$sb/terminal/ghostty/config"
+      sed -i 's/^\[palettes\.cattinum\]/[palettes.other]/' "$sb/terminal/starship.toml"
+      sed -i 's/"type": "disk"/"type": "disk_nonexistent"/' "$sb/terminal/fastfetch/cattinum.jsonc"
+      grep -q total_nonsense_key "$sb/terminal/ghostty/config" \
+        && grep -q 'palettes.other' "$sb/terminal/starship.toml" \
+        && grep -q disk_nonexistent "$sb/terminal/fastfetch/cattinum.jsonc" \
+        || { echo "break fixture did not plant all three faults"; exit 1; }
+      check_terminal_trio_impl "$sb"
+      ;;
+    fonts-vietnamese)
+      if ! command -v fc-list >/dev/null 2>&1; then
+        printf 'fc-list absent: the planted fault cannot be measured\n'
+        return 1
+      fi
+      local sb="$OUT/break/font-tree" all vi fam
+      rm -rf -- "$sb"
+      mkdir -p "$sb/theme"
+      # The fault has to be a family the host really owns but cannot spell tiếng Việt with, so the
+      # candidate is read out of fontconfig rather than named here.
+      all="$OUT/break/families-all.txt"
+      vi="$OUT/break/families-vi.txt"
+      fc-list --format='%{family}\n' | tr ',' '\n' | sed 's/^ *//; s/ *$//' | sort -u > "$all"
+      fc-list ":lang=vi" --format='%{family}\n' | tr ',' '\n' | sed 's/^ *//; s/ *$//' | sort -u > "$vi"
+      fam="$(comm -23 "$all" "$vi" | grep -v '^$' | head -1)"
+      [ -n "$fam" ] || { echo "no installed font family on this host lacks Vietnamese coverage"; exit 1; }
+      awk -v fam="$fam" '/^ui = / {printf "ui = \"%s\"\n", fam; next} {print}' \
+        theme/catppuccin-mocha.toml > "$sb/theme/catppuccin-mocha.toml"
+      grep -q "ui = \"$fam\"" "$sb/theme/catppuccin-mocha.toml" || { echo "break fixture did not plant the uncovered family"; exit 1; }
+      printf 'planted family without Vietnamese coverage: %s\n' "$fam"
+      check_fonts_vietnamese_impl "$sb"
       ;;
     *)
       echo "no break fixture for: $name"

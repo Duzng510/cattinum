@@ -1,7 +1,8 @@
 # Catppuccin Mocha — the single colour source for cattinum.
 #
-# hypr/config/appearance.lua, hypr/config/animations.lua, hypr/config/profiles/*.lua
-# and quickshell/theme/Theme.qml are generated from this file by
+# hypr/config/appearance.lua, hypr/config/animations.lua, hypr/config/profiles/*.lua,
+# quickshell/theme/Theme.qml and terminal/{ghostty/config,ghostty/profiles/*.conf,
+# starship.toml,fastfetch/cattinum.jsonc} are generated from this file by
 # `cargo run --manifest-path core/Cargo.toml -- theme render`.
 # Change values here and regenerate; never hand-edit the output.
 
@@ -73,6 +74,33 @@ ui = "Noto Sans"
 mono = "Iosevka Nerd Font"
 ui_size = 11
 mono_size = 11
+
+# Only the terminal trio needs these: a terminal addresses its colours by ANSI slot
+# number, and no other surface in the shell does. Slots are listed in the order a
+# terminal numbers them, 0..15. The greys ride the surface ramp and the accent hues
+# repeat in the bright row, so a palette change reaches the terminal the same way it
+# reaches the bar.
+[terminal]
+padding_x = 8
+padding_y = 8
+
+[terminal.ansi]
+black = "surface1"
+red = "red"
+green = "green"
+yellow = "yellow"
+blue = "blue"
+purple = "mauve"
+cyan = "teal"
+white = "subtext0"
+bright_black = "surface2"
+bright_red = "red"
+bright_green = "green"
+bright_yellow = "yellow"
+bright_blue = "blue"
+bright_purple = "mauve"
+bright_cyan = "teal"
+bright_white = "subtext1"
 
 [animation.curve.ease_out]
 type = "bezier"
