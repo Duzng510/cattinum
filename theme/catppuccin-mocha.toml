@@ -1,0 +1,194 @@
+# Catppuccin Mocha — the single colour source for cattinum.
+#
+# hypr/config/appearance.lua, hypr/config/animations.lua, hypr/config/profiles/*.lua
+# and quickshell/theme/Theme.qml are generated from this file by
+# `cargo run --manifest-path core/Cargo.toml -- theme render`.
+# Change values here and regenerate; never hand-edit the output.
+
+[meta]
+name = "Catppuccin Mocha"
+upstream = "catppuccin/palette 1.8.0"
+
+# Verified against catppuccin/palette v1.8.0, flavor `mocha` (26 entries).
+[palette]
+rosewater = "#f5e0dc"
+flamingo = "#f2cdcd"
+pink = "#f5c2e7"
+mauve = "#cba6f7"
+red = "#f38ba8"
+maroon = "#eba0ac"
+peach = "#fab387"
+yellow = "#f9e2af"
+green = "#a6e3a1"
+teal = "#94e2d5"
+sky = "#89dceb"
+sapphire = "#74c7ec"
+blue = "#89b4fa"
+lavender = "#b4befe"
+text = "#cdd6f4"
+subtext1 = "#bac2de"
+subtext0 = "#a6adc8"
+overlay2 = "#9399b2"
+overlay1 = "#7f849c"
+overlay0 = "#6c7086"
+surface2 = "#585b70"
+surface1 = "#45475a"
+surface0 = "#313244"
+base = "#1e1e2e"
+mantle = "#181825"
+crust = "#11111b"
+
+# Roles the UI layer asks for, each pointing at a palette entry.
+# A flat-colour key for the wallpaper clear path is still open in the spec,
+# so no role claims that job here.
+[semantic]
+background = "base"
+surface = "surface0"
+surface_alt = "surface1"
+overlay = "overlay0"
+text = "text"
+text_dim = "subtext0"
+accent = "mauve"
+accent_alt = "blue"
+success = "green"
+warning = "peach"
+danger = "red"
+border = "surface1"
+
+[appearance]
+layout = "dwindle"
+gaps_in = 6
+gaps_out = 12
+border_size = 2
+rounding = 8
+rounding_power = 2
+preserve_split = true
+
+[appearance.colors]
+active_border = { palette = "lavender", alpha = "ff" }
+inactive_border = { palette = "surface0", alpha = "cc" }
+
+[font]
+ui = "Noto Sans"
+mono = "Iosevka Nerd Font"
+ui_size = 11
+mono_size = 11
+
+[animation.curve.ease_out]
+type = "bezier"
+points = [[0.25, 1.0], [0.5, 1.0]]
+
+[animation.curve.ease_in_out]
+type = "bezier"
+points = [[0.65, 0.05], [0.36, 1.0]]
+
+[animation.curve.quick]
+type = "bezier"
+points = [[0.15, 0.0], [0.1, 1.0]]
+
+[animation.curve.soft_spring]
+type = "spring"
+mass = 1.0
+stiffness = 150.0
+damping = 20.0
+
+[[animation.leaf]]
+leaf = "global"
+speed = 9.0
+curve = "ease_out"
+
+[[animation.leaf]]
+leaf = "border"
+speed = 5.0
+curve = "ease_out"
+
+[[animation.leaf]]
+leaf = "windows"
+speed = 5.0
+curve = "soft_spring"
+style = "popin 90%"
+
+[[animation.leaf]]
+leaf = "windowsIn"
+speed = 4.5
+curve = "soft_spring"
+style = "popin 90%"
+
+[[animation.leaf]]
+leaf = "windowsOut"
+speed = 2.5
+curve = "ease_in_out"
+
+[[animation.leaf]]
+leaf = "fade"
+speed = 3.0
+curve = "quick"
+
+[[animation.leaf]]
+leaf = "fadeIn"
+speed = 2.0
+curve = "ease_in_out"
+
+[[animation.leaf]]
+leaf = "fadeOut"
+speed = 1.5
+curve = "ease_in_out"
+
+[[animation.leaf]]
+leaf = "workspaces"
+speed = 3.5
+curve = "ease_out"
+style = "fade"
+
+[[animation.leaf]]
+leaf = "workspacesIn"
+speed = 2.5
+curve = "ease_out"
+style = "fade"
+
+[[animation.leaf]]
+leaf = "workspacesOut"
+speed = 2.0
+curve = "ease_in_out"
+style = "fade"
+
+[[animation.leaf]]
+leaf = "layers"
+speed = 4.0
+curve = "ease_out"
+
+[[animation.leaf]]
+leaf = "layersIn"
+speed = 4.0
+curve = "ease_out"
+style = "fade"
+
+[[animation.leaf]]
+leaf = "layersOut"
+speed = 1.5
+curve = "ease_in_out"
+style = "fade"
+
+[[animation.leaf]]
+leaf = "fadeLayersIn"
+speed = 2.0
+curve = "ease_in_out"
+
+[[animation.leaf]]
+leaf = "fadeLayersOut"
+speed = 1.5
+curve = "ease_in_out"
+
+# The two profiles are the only beauty/eco difference the shell carries.
+# Both tables hold the same keys so one renderer serves both.
+[profile.beauty]
+animations = true
+blur = { enabled = true, size = 5, passes = 2, vibrancy = 0.28 }
+shadow = { enabled = true, range = 6, render_power = 3, color = { palette = "crust", alpha = "ee" } }
+opacity = { active = 0.97, inactive = 0.94 }
+
+[profile.eco]
+animations = false
+blur = { enabled = false, size = 3, passes = 1, vibrancy = 0.1 }
+shadow = { enabled = false, range = 4, render_power = 3, color = { palette = "crust", alpha = "cc" } }
+opacity = { active = 1.0, inactive = 1.0 }
