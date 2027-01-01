@@ -83,4 +83,6 @@ Which house law the gate enforces where, and from which task (`docs/HOUSE_RULES.
 
 ## Licence
 
-All Rights Reserved — see [LICENSE](LICENSE).
+All Rights Reserved — see [LICENSE](LICENSE). Nothing here may be copied, modified or redistributed without prior written permission from the copyright holder.
+
+Reasoning, and the rule that keeps the GPL-3.0-derived visual reference out of the tree: [ADR 0004](docs/adr/0004-licence-all-rights-reserved.md).
