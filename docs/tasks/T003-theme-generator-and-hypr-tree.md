@@ -31,14 +31,14 @@ A missing `cargo` fails the first three rows and `tooling-audit` rather than ski
 - **`[lints.cargo] unused_dependencies = "allow"`.** `serde_json` backs the NDJSON bus, not the theme generator, so cargo reports it unused until T006 lands. The dependency set is pinned now, on purpose, with the reason recorded in the manifest rather than each crate being added by the task that first needs it.
 - **`dwindle:split_color` is not in the tree.** Hyprland 0.57.2 has no such option (checked against the installed binary's option strings); the theme carries border colours under `general:col` only.
 - **Fonts.** `Noto Sans` for UI, `Iosevka Nerd Font` for mono — both installed here with Vietnamese coverage per `fc-list :lang=vi`. The row that scores font coverage belongs to T004 and still skips.
-- **`toml = "0.8"` stays.** The lock resolves 0.8.23 while crates.io carries 1.2.3. The version comes from `docs/SPEC.md` §2, so this PR does not upgrade it — owner decision, recorded as an open item below.
+- **`toml = "0.8"` stays.** The lock resolves 0.8.23 while crates.io carries 1.2.3. The version comes from `docs/SPEC.md` §2, so this PR does not upgrade it — ruled in § Owner rulings.
 - **`cargo` added to `REQUIRED_BINS`.** Spec §5 lists it in the mandatory group, and a gate that skips its own Rust checks because a tool vanished is the failure mode that group exists to prevent. It changes the `tooling-audit` row (owned by T001, now `DONE`) from 11 to 12 binaries.
 - **The entry requires only what exists.** `variables.lua` and `keybinds.lua` are later rows; requiring them now would make `--verify-config` fail on a missing module.
 - **`qmllint` was run once, by hand, on the generated `Theme.qml`: 0 warnings.** No row was created for it — the QML rows belong to T008.
 
 ## Evidence
 
-Toolchain measured on the target machine: `rustc 1.101.0 (4fe83d837 2026-12-22) (Arch Linux rust 1:1.101.0-1)`, `cargo 1.101.0 (6b5fa4792 2026-12-16)`. The MSRV floor `rust-version = "1.85"` is satisfied; the crate was not compiled against 1.85 itself, so the floor is declared, not measured.
+Toolchain measured on the target machine: `rustc 1.101.0 (4fe83d837 2026-12-22) (Arch Linux rust 1:1.101.0-1)`, `cargo 1.101.0 (6b5fa4792 2026-12-16)`. The MSRV floor `rust-version = "1.85"` is satisfied by that toolchain; the crate was never compiled against 1.85 itself, so the floor is declared rather than measured, and stays tracked debt (§ Owner rulings).
 
 Normal run, with every file of this PR staged (19 files changed):
 
@@ -119,11 +119,13 @@ Dependencies: 21 packages in `Cargo.lock` (the crate plus 20). Licences from the
 
 `core/target/` occupies 159M; it is gitignored and never committed.
 
-## Open items for the owner
+## Owner rulings (2027-01-01)
 
-- `toml = "0.8"` versus 1.2.3 on crates.io: upgrade, or pin and note the drift in `docs/SPEC.md`? Not changed here.
-- The `rust-version = "1.85"` floor is declared, not measured; a CI job on the MSRV toolchain would be the first real proof.
-- The gate builds `core/` on every run; if CI time becomes annoying, a cargo cache step is the cheap fix and it does not touch the gate.
+- **`toml` stays at `0.8`.** No 1.2.3 upgrade inside this row; if the version moves at all it is a separate later task carrying its own lockfile evidence. `Cargo.lock` pins `toml 0.8.23` and the transitive set that comes with it.
+- **MSRV stays declared, not proven.** `rust-version = "1.85"` stands as spec §2 writes it and no 1.85 toolchain was installed for this PR. Recorded as tracked debt in plain terms: **the floor has never been compiled against a real 1.85** — every measurement here ran on `rustc 1.101.0`. The first honest proof is an MSRV job (a pinned-toolchain step or a CI matrix entry), which is a later row's call and is not claimed in this one.
+- **Merge strategy stays squash.** The shape block's rule is unchanged and PR #1/#2 keep the merge commits they landed with — no history is rewritten. From PR #3 onward, squash is the intended path.
+- **Dependency reasoning corrected against measurement.** Spec §2 defends `default-features = false` on `serde_json` partly by suggesting the crate list is thereby smaller. Measured: `preserve_order` occurs zero times in `cargo tree -e features`, so the flag is not there to drop it — and `indexmap` plus `hashbrown` sit in `Cargo.lock` anyway, pulled by `toml_edit` under `toml 0.8.23`. What the flag does lock is `serde_json`'s own feature surface, nothing more. `docs/SPEC.md` is the owner's verbatim copy and is never edited inside the repo, so the reworded clause travels into the owner's spec source separately; this doc holds the measurement until that lands.
+- Unchanged by the rulings and still open: the gate compiles `core/` on every run, so a cargo cache step in `gate.yml` is the cheap fix that touches no check. One candidate noted but deliberately not done here: `--locked` on the cargo rows, which would turn a stale `Cargo.lock` into a red row instead of a silent re-resolve.
 
 ## Rollback
 
