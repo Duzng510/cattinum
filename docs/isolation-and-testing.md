@@ -1,0 +1,57 @@
+# Isolation and testing
+
+This shell runs on a machine in daily use; isolation is stricter than features (`docs/SPEC.md` §7).
+
+## Isolation contract
+
+- The repo is standalone: it never reads, imports or references anything outside its own tree, and never copies files from the session running now (live Hyprland, ghostty/starship/fastfetch configs).
+- Never write into a live session: Hyprland, D-Bus, autostart or startup state. cattinum's config is loaded only by a session that adopted it.
+- The running session owns `$XDG_CONFIG_HOME/hypr` — that is the real collision. cattinum never symlinks into it until the owner runs `scripts/bootstrap.sh --apply`.
+- Until adoption the shell is not installed by design; the theme renderer and `scripts/toggle-profile.sh` write only inside the repo and `$XDG_STATE_HOME/cattinum/`.
+- After adoption the write mode changes and is re-declared: every write outside the repo and `$XDG_STATE_HOME/cattinum/` is owner-run, and `bootstrap.sh --status` is printed first.
+
+## Read-only sources (closed list)
+
+A new external read source gets a row here before any code reads it.
+
+| Source | Used for | Owner task |
+| --- | --- | --- |
+| `/sys/class/backlight/*` | OSD brightness device | T008 / T015 |
+| `fc-list` | Vietnamese font coverage check | T004 |
+| XDG variable resolution (`$XDG_PICTURES_DIR`, `$XDG_CONFIG_HOME`, `$XDG_RUNTIME_DIR`, `$XDG_STATE_HOME`) — path only, no file content | path resolution | T003 / T006 |
+| `/proc/stat`, `/proc/meminfo`, `/proc/<pid>/cmdline` | baseline footprint and telemetry sampling | T016 / T023 |
+
+Resolving an XDG path never grants reading content outside the repo and `$XDG_STATE_HOME/cattinum/`. Even read-only, never touch the live session's `hypr/`, `ghostty/`, `starship/` or `fastfetch/` configs.
+
+## Runtime state ownership
+
+| State | Single writer |
+| --- | --- |
+| `$XDG_RUNTIME_DIR/cattinum/core.sock` | daemon: creates on start, removes on shutdown |
+| `$XDG_RUNTIME_DIR/cattinum/hypr.sig` | `scripts/start-session.sh` creates; `scripts/toggle-profile.sh` only reads and compares |
+| `$XDG_STATE_HOME/cattinum/` theme and profile state | theme generator and `scripts/toggle-profile.sh` |
+| `$XDG_STATE_HOME/cattinum/wallpaper-candidates`, picker counter | `scripts/set-wallpaper.sh` only |
+
+Teardown removes `$XDG_RUNTIME_DIR/cattinum/`. A crashed session leaves a stale `hypr.sig`, which simply does not match the next instance.
+
+## Isolated testing
+
+- The gate (`bash tools/verify.sh`) is headless and never runs `--live` on CI; `--live` adds manual on-session probes only.
+- Fixtures that prove the gate red live in `tools/out/` (gitignored) or a directory from `mktemp -d`. Never mutate or delete tracked files to prove a failure.
+- `--break <row>` plants the row's fault under `tools/out/break/…`, runs the gate, requires `FAIL` on that row (`GATE: FAIL`, exit 1), then removes the fixtures.
+- Content scanners read `git ls-files` minus a closed exclusion list: `docs/SPEC.md` and `docs/HOUSE_RULES.md` (verbatim owner copies) and `tools/verify.sh` (the scanner's own source).
+- Session-dependent behavior is judged in sandboxes: fabricated `$HOME` for session entry (T021), a stub bus for autostart parity (T018), env + pidfile checks for the launcher handoff (T007).
+
+## Rollback
+
+Two different things are called rollback:
+
+- `scripts/rollback.sh` (T012) undoes symlinks from the manifest: it removes only links this branch added to `$HOME` whose target still points inside the repo; a retargeted link is skipped; it never touches Git.
+- Reverting a merged PR is `git revert` on the commit, or deleting files explicitly. `git checkout main -- paths` does not remove new files and is not a rollback.
+
+## Gate model
+
+- Three states per check: `PASS`, `FAIL`, `SKIP (<reason>)`; `FAIL` wins.
+- `SKIP (<Tnnn> chưa DONE)` is read from the `Status` cell of the owning row in `docs/TASKS.md`: a step runs when its owner is `DOING` or `DONE`, and skips while the owner is `TODO`/`DROPPED`. A step with no owning row in the registry is a gate error.
+- Other `SKIP (<reason>)` values exist only for the closed list: Hyprland `--verify-config` when the binary is present; ghostty/starship/fastfetch checks when that tool is on `PATH`; Vietnamese font coverage when `fc-list` and the theme family are installed; QuickShell type info and `qmllint` rows when available; `--live` probes when the gate runs with `--live` in a live session.
+- `GATE: SKIP (pre-init)` (exit 2) when the repository has no commit; never treated as green.
