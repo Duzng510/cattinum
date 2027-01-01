@@ -80,6 +80,8 @@ GATE: PASS (17 pass, 15 skip)
 
 Exit code `0`.
 
+The same script on the CI runner (`verify`, clean clone, nothing installed by hand): `GATE: PASS (16 pass, 16 skip)`, exit `0` — one pass fewer than locally because Hyprland is absent there and the row prints `SKIP (hyprland binary absent)`, which is the closed-list reason the spec allows, not a skipped `T` row.
+
 Each new row proved red against its own fixture (`bash tools/verify.sh --break "<row>"`, exit `1` in every case, tracked files untouched):
 
 ```
