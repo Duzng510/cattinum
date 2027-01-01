@@ -1,0 +1,126 @@
+# Architecture
+
+Map of the running system: what each process owns, where a fact may be read, and which file is allowed to change what. `docs/SPEC.md` (Vietnamese, the owner's verbatim copy) stays authoritative; the `§` citations below point into it. Decisions are recorded in `docs/adr/`, and the working rules plus gate contract live in `README.md` and `AGENTS.md`.
+
+Status: the theme generator, the Hyprland config tree and the terminal trio are on disk and measured. The daemon, the QML shell, the scripts and the session entry are specified but not written, so this document describes boundaries that later rows must not cross, not behaviour you can run today.
+
+## Principles
+
+- **Zero polling shell loop** (§0, §5). Periodic work lives only in the daemon, on an interval that releases immediately when a stop is requested. No `while true; do … sleep` in a script, no QML `Timer` spawning a subprocess to read state, no polling the D-Bus or Hyprland socket from shell code. The gate's `no-polling` row greps for exactly those shapes.
+- **One colour source** (§0, §2). `theme/catppuccin-mocha.toml` is the only place a colour decision is made; every surface, including the terminal, is generated from it. Inline hex in a tracked file is what the gate is built to catch.
+- **One writer per fact** (§3). Each runtime file has exactly one process that creates it and, where the spec says so, removes it. See the state table below.
+- **Repo independence** (§7). Nothing outside the tree is read or written: not the running Hyprland config, not the ghostty/starship/fastfetch configs in daily use. `docs/isolation-and-testing.md` keeps the closed list of permitted read-only sources, and a new one needs a row there before code opens it.
+- **Every claim is measured or labelled** (§8). `chưa đo` and `chưa chốt / chờ owner` are carried forward verbatim rather than resolved by inference.
+
+## Process model
+
+| Process | Owns | Must not |
+| --- | --- | --- |
+| Hyprland 0.57.2 | windows, workspaces, input, key bindings, the config tree under `hypr/` | — |
+| `cattinum-core` (daemon, `core/`) | NDJSON bus, `/proc` telemetry, the socket at `$XDG_RUNTIME_DIR/cattinum/core.sock` | hold a D-Bus connection, depend on a non-`std` runtime crate, spawn a UI |
+| QuickShell 0.3.2 shell (`quickshell/`) | bar, OSD, notifications, control centre, wallpaper UI, desktop-bus reads | run a periodic wake-up, register a global shortcut (the API does not exist) |
+| Scripts (`scripts/`, later rows) | the handoff between a key press and a state file | poll, or write outside the repo and `$XDG_STATE_HOME/cattinum/` before adoption |
+
+Keys reach the shell only through Hyprland bindings that call scripts, and the shell reacts to the resulting state or device change (`docs/adr/0003`). `docs/keybinds.md` is that contract in the user's language.
+
+## Tree (§3)
+
+```
+core/          Cargo.toml · Cargo.lock · src/{lib,main,render,theme}.rs · tests/render.rs   on disk today
+               planned: src/{bus,dispatch,env,protocol,server,sources,telemetry}.rs · tests/{bus,daemon,dispatch,protocol,sources,telemetry}.rs
+hypr/          hyprland.lua (hand-written entry) · config/{appearance,animations}.lua · config/profiles/*.lua (generated)
+               planned, hand-written: config/{keybinds,variables}.lua (T015)
+quickshell/    theme/Theme.qml (generated)
+               planned: shell.qml · bar/ · controlcenter/ · osd/ · notifications/ · state/ · services/ · wallpaper/
+terminal/      ghostty/config · ghostty/profiles/*.conf · starship.toml · fastfetch/cattinum.jsonc (generated)
+theme/         catppuccin-mocha.toml          ← single source of truth for colour
+scripts/       (none yet) planned: start-session · terminal · toggle-profile · set-wallpaper · screenshot · bootstrap · rollback · install-session-entry · bench
+tools/         verify.sh · out/ (gitignored: fixtures, sandboxes, logs)
+docs/          SPEC · HOUSE_RULES · TASKS · architecture · keybinds · isolation-and-testing · ipc-protocol (T006) · benchmarks (T016) · adr/ · tasks/
+```
+
+Directories appear with their first real file, never as placeholders; `.gitkeep` and empty directories are a gate `FAIL` (§1).
+
+## Generated vs hand-written (§3)
+
+The classification is by authorship, not by location, and the lists are closed. `theme render` writes ten files; `theme check` exits `4` on drift, and the gate's `generated-in-sync` and `render byte-stable` rows grade the same list:
+
+| Generated | Hand-written |
+| --- | --- |
+| `hypr/config/appearance.lua` · `hypr/config/animations.lua` · `hypr/config/profiles/*.lua` · `quickshell/theme/Theme.qml` · `terminal/ghostty/config` · `terminal/ghostty/profiles/*.conf` · `terminal/starship.toml` · `terminal/fastfetch/cattinum.jsonc` | `theme/catppuccin-mocha.toml` · `hypr/hyprland.lua` · `hypr/config/keybinds.lua` · `hypr/config/variables.lua` · `tools/verify.sh` · `scripts/**` · every `.qml` under `quickshell/` except `theme/Theme.qml` |
+
+Changing a generated file means changing `core/src/render.rs` and regenerating. A generated output edited by hand is drift even if it renders correctly, and an extra profile file (`config/profiles/lunar.lua`, `ghostty/profiles/lunar.conf`) is drift too, because the profile set is owned by the theme source.
+
+## Colour, profiles and the no-re-login toggle
+
+`theme/catppuccin-mocha.toml` carries `[meta]`, `[palette]` (Catppuccin Mocha, verified against catppuccin/palette 1.8.0), `[semantic]` roles, `[appearance]`, `[font]`, `[terminal]` + `[terminal.ansi]`, the animation curves and leaves, and `[profile.beauty]` / `[profile.eco]`. Both profile tables hold the same keys, so one renderer serves both; the difference is animations, blur, shadow and opacity — the parts an iGPU actually pays for.
+
+The active profile is a fact on disk, read at config load:
+
+| State | Single writer | Readers |
+| --- | --- | --- |
+| `$XDG_STATE_HOME/cattinum/profile` | the generator and `scripts/toggle-profile.sh` (T022) | `hypr/hyprland.lua` (falls back to `beauty` on anything unreadable) |
+| `$XDG_RUNTIME_DIR/cattinum/hypr.sig` | `scripts/start-session.sh` (T007) — the only writer in a session's life | `scripts/toggle-profile.sh`, which **only compares** it and refuses to reload on a mismatch or a missing file |
+| `$XDG_RUNTIME_DIR/cattinum/core.sock` | the daemon (creates on start, removes on shutdown) | the shell's IPC client (T009) |
+| `$XDG_STATE_HOME/cattinum/wallpaper-candidates`, `picker` | `scripts/set-wallpaper.sh` (T019/T020) | `Wallpaper.qml`, `WallpaperPicker.qml` |
+
+A toggle is therefore: write the profile name, regenerate, reload Hyprland's config — no re-login (§0). The signature is what makes the reload safe: a stale `hypr.sig` from a crashed session simply does not match the next instance, so a reload is refused rather than aimed at whoever owns the socket today. Teardown removes `$XDG_RUNTIME_DIR/cattinum/`.
+
+**Known gap (§3):** the profile keys call the script, not the daemon, so the active profile is agreed by a state file rather than by one process. The intended shape is to route the toggle through the bus (`set_profile`) so daemon, shell and keybind agree, with `toggle-profile.sh` left as the fallback and the state-file writer. That is its own task, not part of T022; until then this line and the note in the T009 task doc are where the gap is recorded — not in `AGENTS.md`.
+
+## Terminal trio (T004)
+
+Direction chosen: **the trio is generated**, not resolved at run time (§3's open fork, settled by measurement in `docs/tasks/T004-terminal-trio.md`). Starship takes one TOML file and has no include mechanism, fastfetch would have to be handed a file installed into the live user config dir, and ghostty cannot resolve a palette reference — so a run-time indirection has nothing to attach to without writing outside the repo. Consequences: the closed generated list grew from five files to ten, `[terminal.ansi]` is the 16-slot ramp that a terminal addresses by number, and starship is emitted with `[palettes.cattinum]` so the prompt references semantic roles only.
+
+Repo-side only, still. Where these files are installed is undecided (`docs/SPEC.md` §7's plan table), and launching ghostty with a profile layer belongs to `scripts/terminal.sh` (T014).
+
+## Daemon and shutdown model (§2)
+
+Event-driven, `std`-only, one JSON value per line over NDJSON: `cattinum-core daemon --stdout` speaks the bus on stdin/stdout, `cattinum-core daemon` serves the socket. Today the binary only implements `theme render` / `theme check`; the daemon is T006's deliverable and `docs/ipc-protocol.md` is written **before** any widget consumes it.
+
+Shutdown order is fixed by §2: stop accepting → mark sources stopping → join the `/proc` and socket reader threads → close the socket → **remove `core.sock`** → exit, with no thread and no process left behind. SIGTERM and SIGINT take the same path. A blocking `accept()` must release within a bounded number of steps on a stop signal; the preferred mechanism is a self-pipe-style wake-up rather than `set_nonblocking` + sleep. What is **not** settled, and stays open in §8 rather than being invented here: how `std` catches the signals without a crate, the exact wake mechanism, how a stale socket is distinguished from a live one without polling, thread count, channel type, timeouts.
+
+## Module ownership (§2)
+
+| Module | Domain |
+| --- | --- |
+| `bus` · `dispatch` · `protocol` · `server` | the IPC domain: frames, routing, serving |
+| `sources` · `telemetry` | daemon-side event sources and the `/proc` sampler (ADR 0003, ADR 0005) |
+| `render` · `theme` | the theme generator: schema validation and emission |
+| `env` | XDG and path resolution — a socket path is resolved here, never concatenated at a call site |
+
+Two safeguards ride along:
+
+- **Crate name.** The package is `cattinum`, the lib target is `cattinum_core`, the bin target is `cattinum-core`; all three are declared explicitly, because omitting `[lib]`/`[[bin]]` yields a binary named `cattinum`, and a lib named `core` would shadow the built-in `::core` (§2). The bin is never placed on `$PATH` (ADR 0006).
+- **Dependency surface.** `serde_json` is built `default-features = false, features = ["std"]` so a later feature cannot quietly pull a new crate into the tree; `cargo tree -e features` is the proof, and `unsafe_code = "deny"` is a crate-level lint. `rust-version = "1.85"` is a floor, not a target — this host builds on `rustc 1.101.0` (§2, measured).
+
+## Install location (§7)
+
+Nothing is installed. Cutover is an explicit owner-run `scripts/bootstrap.sh --apply` (T012) whose preflight labels every destination `CREATE`, `OK` or `CONFLICT` before a single write, and refuses the whole batch on any conflict: no partial symlink set, no silent backup. `scripts/rollback.sh` undoes manifest entries only, and is not `git checkout main -- paths`, which leaves new files on disk.
+
+| Repo source | Destination | Decided |
+| --- | --- | --- |
+| `hypr/` | `$XDG_CONFIG_HOME/hypr` | yes — and it is the real collision with the session in daily use |
+| `quickshell/` · `terminal/ghostty/` · `terminal/starship.toml` · `terminal/fastfetch/` | — | **chưa chốt / chờ owner** |
+| `theme/catppuccin-mocha.toml` · `docs/**` | stay in the repo | yes, never symlinked |
+
+After adoption the write mode changes and is re-declared: from that row on, `theme render` and `toggle-profile.sh` are editing a live session, every command that writes outside the repo and `$XDG_STATE_HOME/cattinum/` is owner-run, and `bootstrap.sh --status` is printed first (§7).
+
+## Aesthetic spec (§7)
+
+Catppuccin Mocha, two profiles, and the layout rhythm of the reference rice [ooNyxoo/umbriel-dots](https://github.com/ooNyxoo/umbriel-dots) — looked at, never copied. That repo is GPL-3.0-derived and this one is All Rights Reserved, so the ban is on terms, not taste: no shader, no animated wallpaper, no display font, no ported code, no `matugen`, with one credit line in `README.md`. Visually the target is the reference minus its ornament, re-expressed in the palette, and fonts are constrained by what the machine already has Vietnamese coverage for (the `fonts-vietnamese` row).
+
+`qmllint` and `theme check` are the only automatic judges of appearance. Looking like the mood board is **Manual AC**: it is not a `DONE` signal for any row, and no gate output claims it.
+
+## Verification
+
+One command, one verdict: `bash tools/verify.sh` (`--live` adds on-session probes, `--break <row>` plants a fault in `tools/out/` and requires that row to print `FAIL`). Which house law is enforced by which row, from which task, is the law index in `README.md`; the skip semantics and the closed list of legitimate `SKIP` reasons are in §5 and in `docs/isolation-and-testing.md`. This document does not restate them, and where it disagrees with those files they are correct.
+
+## ADRs
+
+- [0001](adr/0001-desktop-shell-foundation.md) — desktop shell foundation: four processes, `std`-only daemon.
+- [0002](adr/0002-hyprland-lua-config.md) — Hyprland configuration is a Lua tree, not one `.conf`.
+- [0003](adr/0003-dbus-reads-live-in-the-shell.md) — desktop-bus reads live in the shell; what `sources.rs` may contain.
+- [0004](adr/0004-licence-all-rights-reserved.md) — licence.
+- 0005 — metrics sampler inside the daemon (lands with T016).
+- [0006](adr/0006-session-entry-generated-one-privileged-write.md) — session entry generated into `$HOME`, one privileged write stays the owner's.
