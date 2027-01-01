@@ -8,12 +8,17 @@ use std::process::Command;
 use cattinum_core::{render, theme};
 
 /// The files the renderer owns, in the order it reports them.
-const GENERATED: [&str; 5] = [
+const GENERATED: [&str; 10] = [
     "hypr/config/animations.lua",
     "hypr/config/appearance.lua",
     "hypr/config/profiles/beauty.lua",
     "hypr/config/profiles/eco.lua",
     "quickshell/theme/Theme.qml",
+    "terminal/fastfetch/cattinum.jsonc",
+    "terminal/ghostty/config",
+    "terminal/ghostty/profiles/beauty.conf",
+    "terminal/ghostty/profiles/eco.conf",
+    "terminal/starship.toml",
 ];
 
 const RGBA: &str = "rgba(";
@@ -241,6 +246,194 @@ fn the_qml_output_carries_every_palette_entry_and_role() {
 }
 
 #[test]
+fn the_ghostty_output_carries_the_palette_in_slot_order() {
+    let theme = loaded_theme();
+    let outputs = render::outputs(&theme).expect("render");
+    let config = outputs
+        .get("terminal/ghostty/config")
+        .expect("ghostty config output");
+    for (index, slot) in theme::ANSI_SLOTS.iter().enumerate() {
+        let hex = &theme.palette[&theme.terminal.ansi[*slot]];
+        assert!(
+            config.contains(&format!("palette = {index}={hex}")),
+            "ghostty config does not fill ANSI slot {slot} with {hex}"
+        );
+    }
+    assert_eq!(
+        config.matches("palette = ").count(),
+        theme::ANSI_SLOTS.len(),
+        "ghostty config must carry one line per ANSI slot and nothing else"
+    );
+    assert!(config.contains(&format!("font-family = {}", theme.font.mono)));
+    assert!(config.contains(&format!("font-size = {}", theme.font.mono_size)));
+    assert!(config.contains(&format!("window-padding-x = {}", theme.terminal.padding_x)));
+    assert!(config.contains(&format!("window-padding-y = {}", theme.terminal.padding_y)));
+}
+
+#[test]
+fn each_ghostty_profile_carries_only_its_own_opacity() {
+    let theme = loaded_theme();
+    let outputs = render::outputs(&theme).expect("render");
+    for name in theme::PROFILES {
+        let text = outputs
+            .get(&format!("terminal/ghostty/profiles/{name}.conf"))
+            .expect("ghostty profile output");
+        let settings: Vec<&str> = text
+            .lines()
+            .filter(|line| !line.starts_with('#') && !line.trim().is_empty())
+            .collect();
+        assert_eq!(
+            settings.len(),
+            1,
+            "profile {name} must carry exactly one setting, found {settings:?}"
+        );
+        assert!(
+            settings[0].starts_with("background-opacity"),
+            "profile {name} carries {settings:?} instead of background-opacity"
+        );
+        let value = settings[0]
+            .split_once('=')
+            .expect("key and value")
+            .1
+            .trim()
+            .parse::<f64>()
+            .expect("a parseable opacity");
+        assert_eq!(value, theme.profile[name].opacity.active);
+    }
+}
+
+#[test]
+fn the_starship_output_spells_out_roles_and_references_nothing_else() {
+    let theme = loaded_theme();
+    let text = render::outputs(&theme)
+        .expect("render")
+        .remove("terminal/starship.toml")
+        .expect("starship output");
+    assert!(text.contains("palette = \"cattinum\""));
+    for (role, entry) in &theme.semantic {
+        assert!(
+            text.contains(&format!("{role} = \"{}\"", theme.palette[entry])),
+            "starship palette block is missing role {role}"
+        );
+    }
+    let refs = palette_refs(&text);
+    assert!(
+        refs.len() >= 4,
+        "the prompt must actually reference the palette"
+    );
+    for reference in &refs {
+        assert!(
+            theme.semantic.contains_key(reference),
+            "starship references cattinum.{reference} which is not a semantic role"
+        );
+    }
+}
+
+/// Every `cattinum.<name>` reference in the generated starship file.
+fn palette_refs(text: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut rest = text;
+    while let Some(at) = rest.find("cattinum.") {
+        let tail = &rest[at + "cattinum.".len()..];
+        let name: String = tail
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect();
+        if !name.is_empty() {
+            found.push(name.clone());
+        }
+        rest = &tail[name.len()..];
+    }
+    found
+}
+
+/// Every `#rrggbb` literal in a generated file, found without a regex crate.
+fn hex_literals(text: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut rest = text;
+    while let Some(at) = rest.find('#') {
+        let tail = &rest[at + 1..];
+        let hex: String = tail
+            .chars()
+            .take_while(|c| c.is_ascii_digit() || ('a'..='f').contains(c))
+            .collect();
+        if hex.len() == 6 {
+            found.push(format!("#{hex}"));
+            rest = &tail[6..];
+        } else {
+            rest = tail;
+        }
+    }
+    found
+}
+
+#[test]
+fn no_generated_terminal_file_carries_a_colour_outside_the_palette() {
+    let theme = loaded_theme();
+    let outputs = render::outputs(&theme).expect("render");
+    let mut checked = 0usize;
+    for (path, text) in &outputs {
+        if !path.starts_with("terminal/") {
+            continue;
+        }
+        for hex in hex_literals(text) {
+            assert!(
+                theme.palette.values().any(|known| *known == hex),
+                "{path} carries {hex} which the theme source does not declare"
+            );
+            checked += 1;
+        }
+    }
+    assert!(
+        checked > theme::ANSI_SLOTS.len(),
+        "the terminal trio emitted {checked} colour literals, so nothing was checked"
+    );
+}
+
+#[test]
+fn the_fastfetch_output_binds_its_colours_to_roles() {
+    let theme = loaded_theme();
+    let text = render::outputs(&theme)
+        .expect("render")
+        .remove("terminal/fastfetch/cattinum.jsonc")
+        .expect("fastfetch output");
+    for role in ["accent", "accent_alt", "overlay"] {
+        let hex = &theme.palette[&theme.semantic[role]];
+        assert!(
+            text.contains(&format!("\"{hex}\"")),
+            "fastfetch config lost the {role} colour {hex}"
+        );
+    }
+    assert!(
+        text.contains("\"modules\""),
+        "fastfetch config has no modules"
+    );
+    for module in ["title", "os", "kernel", "uptime", "shell", "memory"] {
+        assert!(
+            text.contains(&format!("\"{module}\"")),
+            "fastfetch config dropped the {module} module"
+        );
+    }
+}
+
+#[test]
+fn an_unowned_terminal_profile_file_is_caught() {
+    let root = sandbox("extra-terminal-profile");
+    let theme = loaded_theme();
+    render::write(&root, &theme).expect("seed sandbox");
+    fs::write(
+        root.join("terminal/ghostty/profiles/lunar.conf"),
+        "background-opacity = 1.0\n",
+    )
+    .expect("plant file");
+    assert_eq!(
+        render::stale(&root, &theme).expect("scan sandbox"),
+        vec!["terminal/ghostty/profiles/lunar.conf".to_owned()]
+    );
+    cleanup(&root);
+}
+
+#[test]
 fn the_cli_renders_then_reports_a_fresh_tree() {
     let core = env!("CARGO_BIN_EXE_cattinum-core");
     let root = sandbox("cli");
@@ -308,7 +501,7 @@ fn the_cli_refuses_bad_arguments_and_an_absent_theme() {
 #[test]
 fn the_schema_refuses_a_theme_that_would_generate_a_broken_tree() {
     let source = fs::read_to_string(repo_root().join(theme::THEME_PATH)).expect("theme source");
-    let cases: [(&str, String, &str); 10] = [
+    let cases: [(&str, String, &str); 14] = [
         (
             "uppercase-hex palette entry",
             source.replacen("#cba6f7", "#CBA6F7", 1),
@@ -343,6 +536,26 @@ fn the_schema_refuses_a_theme_that_would_generate_a_broken_tree() {
         ),
         ("a stray key", source.replacen("gaps_out = 12", "gaps_out = 12\ngaps_diagonal = 3", 1), "gaps_diagonal"),
         ("a missing table", source.replacen("[semantic]", "[typography]", 1), "semantic"),
+        (
+            "an ANSI slot pointing at a missing palette entry",
+            source.replacen("bright_white = \"subtext1\"", "bright_white = \"moonstone\"", 1),
+            "terminal.ansi.bright_white points at palette entry 'moonstone'",
+        ),
+        (
+            "a dropped ANSI slot",
+            source.replacen("bright_cyan = \"teal\"\n", "", 1),
+            "must declare exactly",
+        ),
+        (
+            "an ANSI slot under the wrong name",
+            source.replacen("bright_cyan", "bright_teal", 1),
+            "missing the slot 'bright_cyan'",
+        ),
+        (
+            "negative terminal padding",
+            source.replacen("padding_x = 8", "padding_x = -8", 1),
+            "terminal.padding_x is negative",
+        ),
     ];
     for (label, mutated, needle) in cases {
         assert_ne!(mutated, source, "mutation for {label} did not apply");

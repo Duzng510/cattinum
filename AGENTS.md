@@ -23,10 +23,10 @@
 - `quickshell/` — QuickShell 0.3.2 QML shell: bar, OSD, notifications, control centre, wallpaper, UI state, core client.
 - `scripts/` — session/UI helper scripts invoked from Hyprland keybinds.
 - `theme/` — single colour source `catppuccin-mocha.toml`.
-- `terminal/` — ghostty, starship, fastfetch config.
+- `terminal/` — ghostty, starship, fastfetch config, all generated from the theme source (nothing here is linked into `$XDG_CONFIG_HOME` yet).
 - `tools/` — `verify.sh` gate plus gitignored `out/` scratch and fixtures.
 - `docs/` — spec, house rules, registry, design docs, ADRs, task evidence (`docs/tasks/`).
-- Generated files (never hand-edit; change the generator and regenerate): `hypr/config/appearance.lua`, `hypr/config/animations.lua`, `hypr/config/profiles/*.lua`, `quickshell/theme/Theme.qml`.
+- Generated files (never hand-edit; change the generator and regenerate): `hypr/config/appearance.lua`, `hypr/config/animations.lua`, `hypr/config/profiles/*.lua`, `quickshell/theme/Theme.qml`, `terminal/ghostty/config`, `terminal/ghostty/profiles/*.conf`, `terminal/starship.toml`, `terminal/fastfetch/cattinum.jsonc`.
 
 ## Commands
 
