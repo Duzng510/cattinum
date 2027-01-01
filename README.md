@@ -6,12 +6,12 @@ Visual mood board — layout rhythm and spacing only; no files, shaders, fonts o
 
 ## Status
 
-Early scaffold: repository governance, the headless gate and CI only. Nothing here is installed on a live session; features land task by task per `docs/SPEC.md` §6.
+Early scaffold: repository governance, the headless gate, CI and the theme generator (`theme render` / `theme check`). Nothing here is installed on a live session; features land task by task per `docs/SPEC.md` §6.
 
 ## Requirements
 
 - EndeavourOS/Arch, Hyprland 0.57, GNU Bash, zsh.
-- `rustc` >= 1.85 (MSRV floor of `core/`).
+- `rustc` >= 1.85 (MSRV floor of `core/`) and `cargo` on `PATH`: the Rust rows of the gate report `FAIL`, not `SKIP`, when the toolchain is missing.
 - Host tools for later steps only: QuickShell 0.3.2, `qmllint`, `grim`, `wl-copy`, `wpctl`, `brightnessctl`, `playerctl`, `ghostty`, `starship`, `fastfetch`. The headless gate runs without them.
 
 ## Quickstart (clean clone)
@@ -27,7 +27,8 @@ The repo never writes to a live session. Installation is an explicit owner-run `
 ## Configuration
 
 - Hyprland: Lua config under `hypr/` (`hyprland.lua` entry; `config/variables.lua` holds `mainMod`).
-- Theme: one colour source, `theme/catppuccin-mocha.toml`; generated outputs are listed in `AGENTS.md`.
+- Theme: one colour source, `theme/catppuccin-mocha.toml`; regenerate with `cargo run --manifest-path core/Cargo.toml -- theme render`, verify with `... -- theme check` (exit `4` when the tree is stale). Generated outputs are listed in `AGENTS.md`.
+- Profile: `hypr/hyprland.lua` reads the active name from `$XDG_STATE_HOME/cattinum/profile` and falls back to `beauty`.
 - Docs: `docs/SPEC.md` (Vietnamese, authoritative, verbatim), `docs/HOUSE_RULES.md` (vibe v1.12, verbatim), `docs/TASKS.md` (registry).
 
 ## Check command

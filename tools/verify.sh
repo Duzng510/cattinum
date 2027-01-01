@@ -128,7 +128,7 @@ find_empty_dirs() {
 
 # ---- Hygiene checks ----
 
-REQUIRED_BINS=(bash git mktemp chmod grep sed awk find sort wc printf)
+REQUIRED_BINS=(bash git cargo mktemp chmod grep sed awk find sort wc printf)
 
 check_tooling_audit() {
   local missing=() b
@@ -465,6 +465,231 @@ check_no_polling() {
   no_polling_impl "${files[@]}"
 }
 
+# ---- Rust · theme · host tools ----
+
+CORE_MANIFEST="core/Cargo.toml"
+GENERATED_FILES="hypr/config/animations.lua hypr/config/appearance.lua hypr/config/profiles/beauty.lua hypr/config/profiles/eco.lua quickshell/theme/Theme.qml"
+
+# `cargo` carries no "Applies when" clause in the spec's skip table, so once its owning row is
+# open a missing toolchain is a FAIL rather than a silent green.
+require_cargo() {
+  command -v cargo >/dev/null 2>&1 && return 0
+  printf 'cargo is missing, so the Rust group cannot be measured (toolchain install is owner-run)\n'
+  return 1
+}
+
+strip_root() {
+  sed -e "s|$ROOT/||g"
+}
+
+brief() {
+  printf '%s' "$1" | strip_root | awk 'NF' | head -3
+}
+
+theme_run() {
+  cargo run --quiet --manifest-path "$CORE_MANIFEST" -- theme "$1" --root "$2"
+}
+
+# A blind checker stands in for the failure this group exists to catch: drift that exits 0.
+theme_check_at() {
+  local root="$1"
+  if [ "${THEME_CHECK_BLIND:-0}" = "1" ]; then
+    printf 'stale: hypr/config/appearance.lua\n'
+    return 0
+  fi
+  theme_run check "$root"
+}
+
+theme_seed_sandbox() {
+  local sb="$1"
+  [ -f "$sb/theme/catppuccin-mocha.toml" ] && return 0
+  rm -rf -- "$sb"
+  mkdir -p "$sb/theme"
+  cp theme/catppuccin-mocha.toml "$sb/theme/catppuccin-mocha.toml"
+}
+
+check_cargo_fmt_impl() {
+  local crate="${1:-core}" out
+  require_cargo || return 1
+  if [ ! -f "$crate/Cargo.toml" ]; then
+    printf 'no manifest at %s/Cargo.toml\n' "$crate"
+    return 1
+  fi
+  if out="$(cargo fmt --manifest-path "$crate/Cargo.toml" -- --check 2>&1)"; then
+    printf 'rustfmt clean over %s\n' "$crate"
+    return 0
+  fi
+  printf 'rustfmt wants changes in %s:\n%s\n' "$crate" "$(brief "$out")"
+  return 1
+}
+
+check_cargo_fmt() {
+  check_cargo_fmt_impl core
+}
+
+check_cargo_clippy_impl() {
+  local crate="${1:-core}" out
+  require_cargo || return 1
+  if out="$(cargo clippy --manifest-path "$crate/Cargo.toml" --all-targets -- -D warnings 2>&1)"; then
+    printf 'clippy --all-targets -D warnings clean over %s\n' "$crate"
+    return 0
+  fi
+  printf 'clippy reported:\n%s\n' "$(printf '%s\n' "$out" | strip_root | grep -E '^(error|warning)' | head -3)"
+  return 1
+}
+
+check_cargo_clippy() {
+  check_cargo_clippy_impl core
+}
+
+check_cargo_test_impl() {
+  local crate="${1:-core}" out rc
+  require_cargo || return 1
+  out="$(cargo test --manifest-path "$crate/Cargo.toml" 2>&1)"
+  rc=$?
+  if [ "$rc" -ne 0 ]; then
+    printf 'cargo test exited %s:\n%s\n' "$rc" "$(printf '%s\n' "$out" | strip_root | grep -E '(FAILED$|panicked at|^error)' | head -3)"
+    return 1
+  fi
+  printf 'cargo test: %s\n' "$(printf '%s\n' "$out" | awk '/^test result:/ {t++; p+=$4; f+=$6} END {printf "%d target(s), %d passed, %d failed", t, p, f}')"
+  return 0
+}
+
+check_cargo_test() {
+  check_cargo_test_impl core
+}
+
+check_render_byte_stable_impl() {
+  local a="${1:-$OUT/render-a}" b="${2:-$OUT/render-b}" out rc f missing=()
+  require_cargo || return 1
+  theme_seed_sandbox "$a"
+  theme_seed_sandbox "$b"
+  out="$(theme_run render "$a" 2>&1)" || { printf 'first render failed:\n%s\n' "$(brief "$out")"; return 1; }
+  out="$(theme_run render "$b" 2>&1)" || { printf 'second render failed:\n%s\n' "$(brief "$out")"; return 1; }
+  for f in $GENERATED_FILES; do
+    [ -s "$a/$f" ] || missing+=("$f")
+  done
+  if [ ${#missing[@]} -gt 0 ]; then
+    printf 'renderer produced nothing for: %s\n' "${missing[*]}"
+    return 1
+  fi
+  if ! out="$(diff -r "$a" "$b" 2>&1)"; then
+    printf 'two renders of one theme source differ:\n%s\n' "$(printf '%s\n' "$out" | strip_root | head -3)"
+    return 1
+  fi
+  printf '%d generated files written twice, byte-identical\n' "$(printf '%s\n' $GENERATED_FILES | wc -l)"
+  return 0
+}
+
+check_render_byte_stable() {
+  check_render_byte_stable_impl
+}
+
+check_generated_in_sync_impl() {
+  local root="${1:-.}" out rc
+  require_cargo || return 1
+  out="$(theme_check_at "$root" 2>&1)"
+  rc=$?
+  if [ "$rc" -ne 0 ]; then
+    printf 'theme check exited %s:\n%s\n' "$rc" "$(brief "$out")"
+    return 1
+  fi
+  printf 'generated tree under %s matches the theme source\n' "$root"
+  return 0
+}
+
+check_generated_in_sync() {
+  check_generated_in_sync_impl .
+}
+
+check_theme_check_impl() {
+  local sb="$OUT/theme-contract" out rc errs=()
+  require_cargo || return 1
+  rm -rf -- "$sb"
+  theme_seed_sandbox "$sb"
+  out="$(theme_run render "$sb" 2>&1)" || { printf 'could not seed the sandbox:\n%s\n' "$(brief "$out")"; return 1; }
+
+  theme_check_at "$sb" >/dev/null 2>&1
+  rc=$?
+  [ "$rc" -eq 0 ] || errs+=("in-sync tree exited $rc, expected 0")
+
+  printf -- '-- hand edit\n' >> "$sb/hypr/config/appearance.lua"
+  theme_check_at "$sb" >/dev/null 2>&1
+  rc=$?
+  [ "$rc" -eq 4 ] || errs+=("edited generated file exited $rc, expected 4")
+
+  rm -f "$sb/quickshell/theme/Theme.qml"
+  theme_check_at "$sb" >/dev/null 2>&1
+  rc=$?
+  [ "$rc" -eq 4 ] || errs+=("deleted generated file exited $rc, expected 4")
+
+  printf 'hl.config({})\n' > "$sb/hypr/config/profiles/lunar.lua"
+  theme_check_at "$sb" >/dev/null 2>&1
+  rc=$?
+  [ "$rc" -eq 4 ] || errs+=("unowned profile file exited $rc, expected 4")
+
+  printf 'this is not toml [[[\n' > "$sb/theme/catppuccin-mocha.toml"
+  theme_check_at "$sb" >/dev/null 2>&1
+  rc=$?
+  [ "$rc" -eq 1 ] || errs+=("unreadable theme source exited $rc, expected 1 and never 4")
+
+  if [ ${#errs[@]} -gt 0 ]; then
+    printf '%s\n' "${errs[*]}"
+    return 1
+  fi
+  printf 'theme check exits 0 in sync, 4 on drift (edited, deleted, unowned profile), 1 on a broken source\n'
+  return 0
+}
+
+check_theme_check() {
+  check_theme_check_impl
+}
+
+check_hyprland_verify_impl() {
+  local entry="${1:-hypr/hyprland.lua}"
+  if ! command -v hyprland >/dev/null 2>&1; then
+    printf 'hyprland binary absent\n'
+    return 2
+  fi
+  if [ ! -f "$entry" ]; then
+    printf 'hyprland entry config %s is missing\n' "$entry"
+    return 1
+  fi
+  local sb="$OUT/hypr-verify" p out rc bad=()
+  rm -rf -- "$sb"
+  mkdir -p "$sb/state/cattinum" "$sb/runtime"
+  for p in beauty eco; do
+    printf '%s\n' "$p" > "$sb/state/cattinum/profile"
+    out="$(XDG_STATE_HOME="$PWD/$sb/state" XDG_RUNTIME_DIR="$PWD/$sb/runtime" hyprland --verify-config --config "$entry" 2>&1)"
+    rc=$?
+    if [ "$rc" -ne 0 ] || ! printf '%s\n' "$out" | grep -q '^config ok$'; then
+      bad+=("$p exited $rc: $(printf '%s\n' "$out" | strip_root | grep -v '^[[:space:]]*$' | tail -1)")
+    fi
+  done
+  if [ ${#bad[@]} -gt 0 ]; then
+    printf 'hyprland --verify-config rejected the tree: %s\n' "${bad[*]}"
+    return 1
+  fi
+  printf 'hyprland --verify-config prints config ok for beauty and eco in an isolated XDG_RUNTIME_DIR\n'
+  return 0
+}
+
+check_hyprland_verify_config() {
+  check_hyprland_verify_impl
+}
+
+# One throwaway crate per cargo break fixture, with the repo root's siblings so the
+# path-dependent tests of the real crate still pass inside it.
+break_clone_crate() {
+  local base="$OUT/break/rust-clone"
+  rm -rf -- "$base"
+  mkdir -p "$base/core"
+  cp core/Cargo.toml core/Cargo.lock "$base/core/"
+  cp -r core/src core/tests "$base/core/"
+  cp -r theme hypr quickshell "$base/"
+  printf '%s' "${base#"$ROOT"/}/core"
+}
+
 check_unimplemented() {
   printf 'step is registered for its owning row but has no check body yet\n'
   return 1
@@ -497,13 +722,13 @@ add_spec "Hygiene" "docs map" "T005" check_docs_map
 
 add_spec "No polling" "no-polling" "T001" check_no_polling
 
-add_spec "Rust · theme · host tools" "cargo-fmt" "T003" check_unimplemented
-add_spec "Rust · theme · host tools" "cargo-clippy" "T003" check_unimplemented
-add_spec "Rust · theme · host tools" "cargo-test" "T003" check_unimplemented
-add_spec "Rust · theme · host tools" "render byte-stable" "T003" check_unimplemented
-add_spec "Rust · theme · host tools" "generated-in-sync" "T003" check_unimplemented
-add_spec "Rust · theme · host tools" "theme check" "T003" check_unimplemented
-add_spec "Rust · theme · host tools" "hyprland-verify-config" "T003" check_unimplemented
+add_spec "Rust · theme · host tools" "cargo-fmt" "T003" check_cargo_fmt
+add_spec "Rust · theme · host tools" "cargo-clippy" "T003" check_cargo_clippy
+add_spec "Rust · theme · host tools" "cargo-test" "T003" check_cargo_test
+add_spec "Rust · theme · host tools" "render byte-stable" "T003" check_render_byte_stable
+add_spec "Rust · theme · host tools" "generated-in-sync" "T003" check_generated_in_sync
+add_spec "Rust · theme · host tools" "theme check" "T003" check_theme_check
+add_spec "Rust · theme · host tools" "hyprland-verify-config" "T003" check_hyprland_verify_config
 add_spec "Rust · theme · host tools" "terminal trio" "T004" check_unimplemented
 add_spec "Rust · theme · host tools" "fonts-vietnamese" "T004" check_unimplemented
 
@@ -532,6 +757,9 @@ break_supported() {
     no-machine-paths|no-escaping-paths|no-secrets|no-gitkeep-or-empty-dirs) return 0 ;;
     required-skeleton-files|registry-format|self-test|licence) return 0 ;;
     "docs map"|tooling-audit|no-polling) return 0 ;;
+    cargo-fmt|cargo-clippy|cargo-test) return 0 ;;
+    "render byte-stable"|generated-in-sync|"theme check") return 0 ;;
+    hyprland-verify-config) return 0 ;;
   esac
   return 1
 }
@@ -600,6 +828,54 @@ break_eval() {
       local fx="tools/out/break/poll.sh"
       printf '#!/usr/bin/env bash\nwhile true; do\n  sleep 5\ndone\n' > "$fx"
       no_polling_impl "$fx"
+      ;;
+    cargo-fmt)
+      local crate; crate="$(break_clone_crate)"
+      printf '\npub fn gate_break( ) ->i32{42}\n' >> "$crate/src/lib.rs"
+      check_cargo_fmt_impl "$crate"
+      ;;
+    cargo-clippy)
+      local crate; crate="$(break_clone_crate)"
+      printf '\npub fn gate_break() -> i32 {\n    let unused = 1;\n    return 2;\n}\n' >> "$crate/src/lib.rs"
+      check_cargo_clippy_impl "$crate"
+      ;;
+    cargo-test)
+      local crate; crate="$(break_clone_crate)"
+      printf '\n#[test]\nfn gate_break_fails() {\n    panic!("planted fault");\n}\n' >> "$crate/tests/render.rs"
+      check_cargo_test_impl "$crate"
+      ;;
+    "render byte-stable")
+      local a="$OUT/break/render-a" b="$OUT/break/render-b"
+      rm -rf -- "$a" "$b"
+      theme_seed_sandbox "$a"
+      theme_seed_sandbox "$b"
+      sed -i 's/^crust = "#11111b"/crust = "#11111c"/' "$b/theme/catppuccin-mocha.toml"
+      grep -q '11111c' "$b/theme/catppuccin-mocha.toml" || { echo "break fixture did not mutate the theme source"; exit 1; }
+      check_render_byte_stable_impl "$a" "$b"
+      ;;
+    generated-in-sync)
+      local sb="$OUT/break/sync-sandbox"
+      rm -rf -- "$sb"
+      mkdir -p "$sb"
+      cp -r theme hypr quickshell "$sb/"
+      printf -- '-- hand edit\n' >> "$sb/hypr/config/appearance.lua"
+      check_generated_in_sync_impl "$sb"
+      ;;
+    "theme check")
+      THEME_CHECK_BLIND=1 check_theme_check_impl
+      ;;
+    hyprland-verify-config)
+      if ! command -v hyprland >/dev/null 2>&1; then
+        printf 'hyprland binary absent: the planted fault cannot be measured\n'
+        return 1
+      fi
+      local sb="$OUT/break/hypr-tree"
+      rm -rf -- "$sb"
+      mkdir -p "$sb"
+      cp -r hypr "$sb/hypr"
+      sed -i 's/^        border_size = 2,$/        border_size = 2,\n        total_nonsense_key = 1,/' "$sb/hypr/config/appearance.lua"
+      grep -q total_nonsense_key "$sb/hypr/config/appearance.lua" || { echo "break fixture did not plant the unknown key"; exit 1; }
+      check_hyprland_verify_impl "$sb/hypr/hyprland.lua"
       ;;
     *)
       echo "no break fixture for: $name"

@@ -1,0 +1,26 @@
+[package]
+name = "cattinum"
+version = "0.0.0"
+edition = "2021"
+rust-version = "1.85"
+publish = false
+
+[lib]
+name = "cattinum_core"         # so we never shadow the built-in `::core`
+
+[[bin]]
+name = "cattinum-core"
+path = "src/main.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", default-features = false, features = ["std"] }
+toml = "0.8"
+
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.cargo]
+# `serde_json` serves the NDJSON bus, not the theme generator, so cargo would report it as
+# unused until the bus exists. The dependency set is pinned here on purpose instead of added later.
+unused_dependencies = "allow"
