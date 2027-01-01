@@ -7,7 +7,7 @@ Registry from `docs/SPEC.md` §6: one row per task, one branch per row, one PR p
 | T001 | Skeleton, `tools/verify.sh`, `gate.yml`: three states, registry-keyed SKIP, injected-leak self-test, minimal audit (§6) | DONE | PR #1 |
 | T002 | README §Licence + ADR 0004 — own PR; does not recreate `LICENSE` (§6) | DONE | PR #2 |
 | T003 | `theme/catppuccin-mocha.toml` + `core/Cargo.toml` + lockfile + `core/src/main.rs` + `core/src/render.rs` + modular `hypr/config/**`, two profiles (§6) | DONE | PR #3 |
-| T004 | `terminal/ghostty/`, `terminal/starship.toml`, `terminal/fastfetch/` + Vietnamese font coverage (§6) | DOING | |
+| T004 | `terminal/ghostty/`, `terminal/starship.toml`, `terminal/fastfetch/` + Vietnamese font coverage (§6) | DOING | PR #4 |
 | T005 | `docs/architecture.md`, `docs/keybinds.md` (Vietnamese), ADR 0001–0003 + 0006 (§6) | TODO | |
 | T006 | `docs/ipc-protocol.md` (before any widget) + daemon `core/` (§6) | TODO | |
 | T007 | `scripts/start-session.sh` (§6) | TODO | |
