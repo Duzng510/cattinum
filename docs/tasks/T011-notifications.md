@@ -56,7 +56,14 @@ GATE: FAIL (1 check(s) failed, 27 pass, 5 skip)
 FAIL | OSD sources | OSD sources | bad-member -> Warning: …/tools/out/break/qml-root/quickshell/shell.qml:28:21: Member "osdVisivle" not found on type "Ui" [missing-property] ; no-prime -> the baseline guard does not precede the card call site in Osd.qml ; hex-colour -> 1 inline hex colour(s) outside the generated palette ; spawn-outside-exempt -> the shell spawns a process in 1 file(s)
 ```
 
-**CI is not this machine** and this row is the first to need a tool outside the closed optional list: `notification claim` shells out to `dbus-daemon` and `busctl`, and §200's host-only list has no row naming either one, so a runner without them gets `FAIL` with both binaries named rather than a silent `SKIP`. Recorded on the PR once the run is read.
+**CI is not this machine**, and this row is the first to need a tool outside §200's optional list. Measured on this PR's own `verify` job: `dbus-daemon` and `busctl` are present on the runner, and the row ran for real there —
+
+```
+PASS | Autostart parity | notification claim | notification claim: org.freedesktop.Notifications named once in …
+GATE: PASS (24 pass, 9 skip)
+```
+
+against this host's `28 pass, 5 skip`. The four-row delta is the same tooling-only set §217 requires to print `SKIP` rather than `FAIL` (`hyprland-verify-config`, `terminal trio`, `fonts-vietnamese`, and `OSD sources`' `qmllint` half), so no row is lost between the two machines and no runner needed a package installed. Had the two D-Bus binaries been absent the row would have printed `FAIL` naming them — §200's optional list has no row for them, and adding one is an owner decision rather than something this row may do to itself.
 
 ## Yellow-light choices
 
