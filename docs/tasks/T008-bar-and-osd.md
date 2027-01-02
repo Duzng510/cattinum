@@ -6,7 +6,7 @@
 - `quickshell/bar/Bar.qml` (85) — workspace pills from `Hyprland.workspaces`, the telemetry cells, the daemon-alive string, a `HH:mm` clock on `SystemClock`. No file read, no process spawn.
 - `quickshell/osd/Osd.qml` (176) — the device-driven card: `Pipewire.defaultAudioSink` and `defaultAudioSource`, and the kernel backlight through two `FileView`s (`max_brightness` preloaded, `actual_brightness` with `watchChanges`), with the baseline-then-flash rule from §35.
 - `quickshell/services/CoreClient.qml` (78) + `quickshell/state/Ui.qml` (31) — carried in from T009/T010 on the owner's ruling that this row ships the minimum those two rows need; both are singletons with a `qmldir`, and `docs/ipc-protocol.md` remains the contract they must keep.
-- `quickshell/theme/Palette.qml` + `theme/qmldir` — a singleton wrapping the generated `Theme`, so a delegate reaches a colour without an id from outside its component.
+- `quickshell/theme/CatPalette.qml` + `theme/qmldir` — a singleton wrapping the generated `Theme`, so a delegate reaches a colour without an id from outside its component. The name is not `Palette`: measured on the owner's live session, that identifier is already exported by `import QtQuick` and shadows the singleton, which is the second section below.
 - `core/src/render.rs` (+6) and `core/tests/render.rs` (+37/−4) — the generator emitted a semantic role that names its own palette entry **twice** into one `QtObject`; `quickshell/theme/Theme.qml` is regenerated with the duplicate gone. Cross-row file edit, bundled here because the lint that found it is this row's machine (the T003-fix-in-PR-#7 precedent).
 - `tools/verify.sh` (+~320) — three rows registered in place of `check_unimplemented`: `OSD sources` (T008), `QML parameters` and `view clauses` (T008), each with a `--break` fixture; plus the shared `qml_lint_bin` / `qml_lint_file` / `qml_all_qml` / `qml_handwritten` / `qml_hyprland_shim` helpers and two awk scanners.
 - `docs/architecture.md`, `docs/isolation-and-testing.md`, `docs/ipc-protocol.md` — the tree, the new read sources, and the consumer table corrected to what Bar actually reads.
@@ -20,7 +20,7 @@
 - **Priming is graded by ordering, not by presence.** The row requires the `seen[kind] === undefined` guard to appear **before** the only `Ui.showOsd(` call site in `Osd.qml`, and requires exactly one such call site — T010's row counts it. A missing device never reaches the card, and an unchanged value never reaches it either.
 - **No periodic wake-up in QML either.** §5's ban is written for shell (`no QML Timer spawning a subprocess`) and the existing `no-polling` row only greps `*.sh`, so the QML half is enforced here: `Process {` is banned outright, `repeat: true` is banned, and the only clock-shaped object in the tree is the library's `SystemClock`. Refresh is one `Connections` handler; `subscribe` stays Reserved.
 - **The contract is checked in both directions.** Every `"type": "…"` the client sends must be a name `docs/ipc-protocol.md` answers today (`hello`, `snapshot`), and no Reserved name (`subscribe`, `set_profile`, …) may appear in code. The scan strips `//` comments first — the files are allowed to *say* which names are reserved and why, and they are what produced the first two "violations".
-- **One colour source stays one.** No `#rrggbb` outside `theme/Theme.qml`: `Palette.*` or nothing.
+- **One colour source stays one.** No `#rrggbb` outside `theme/Theme.qml`: `CatPalette.*` or nothing.
 
 ## Measured while writing
 
@@ -103,6 +103,76 @@ The plant lands on line 18 of the copy, which is the line the owner's error name
 
 **The same run named one more thing, smaller.** `@shell.qml[26:5]: Setting `height` is deprecated. Set `implicitHeight` instead.` and its `width` twin: QuickShell 0.3.2 sizes a window from its implicit size, so the OSD's `FloatingWindow` declares `implicitWidth: 240` / `implicitHeight: 96` now. A grep over every window object in the shell finds no other window-level size — the notification window never set one. Reading that log back has the same trap as item 1 above: `log.qslog` holds bytes GNU grep calls binary, so `grep 'Bar.qml'` answers `binary file matches` and prints none of the lines that matched; `-a` is what shows them.
 
+## After merge: the second defect only a live run could show (2027-01-02)
+
+The owner's second run got past the load and into the render. The config mounted every surface, and the log was a burst of `Unable to assign [undefined] to QColor` / `to QString` / `to double` at one line per colour and font in the shell — while the bar showed no pill faces at all. `docs/tasks/T011-notifications.md` carries the live-check steps this defect was blocking.
+
+**Root cause: the singleton's name was already taken.** `import QtQuick` exports a QML type named `Palette` (`QQuickPalette`, registered inside `libQt6Quick.so.6`, which is why the name appears in no installed `.qmltypes` and no grep could have found it). That ambient name wins over the singleton `theme/qmldir` declares, so in `Bar.qml`, `Osd.qml` and `Notifications.qml` the identifier `Palette` was QtQuick's object and **every** member read came back `undefined`. Measured on this host with the three shipped theme files copied into `tools/out/` and run under `env -i` with `QT_QPA_PLATFORM=offscreen`:
+
+| probe | result |
+| --- | --- |
+| `typeof Palette` with **no** theme import at all | `object`, and `String(Palette)` = `QtQuick/Palette`; `Palette.text` = `undefined` |
+| shipped `theme/` copy, name read bare | `text/crust/accent/surface/border/uiFont/uiFontSize/monoFontSize` all `undefined` |
+| same copy, singleton renamed (`CatPalette`) | `#cdd6f4 / #11111b / Noto Sans / 11 / 11` |
+| same copy, `import "theme" as Cat` → `Cat.Palette.text` | `#cdd6f4` |
+| theme import moved **before** `import QtQuick` | still `QtQuick/Palette` — order does not change the winner |
+| `Theme {}` instantiated directly | `#cdd6f4`, `uiFontSize = 11` |
+
+So the generated `theme/Theme.qml` and the `pragma Singleton` + `qmldir` mechanism are both exonerated: the only defect was the name at the point of use. The blast radius is 32 reads — `Bar.qml` 14, `Osd.qml` 10, `Notifications.qml` 8 — and the shell's other two singletons are unaffected (`typeof Ui` and `typeof CoreClient` under a bare `import QtQuick` both read `undefined`, i.e. free).
+
+**Why the silent lines are not healthy lines.** Sorting the 32 sites by assignment target reproduces the owner's log exactly, with no exception: silent are `Rectangle.color` (`Bar.qml:33`, `Osd.qml:121`, `156`, `162`) and `Rectangle.height` (`Bar.qml:34`); reporting are every `Text.color`, every `font.family` and `font.pointSize`, and the one grouped property `border.color` (`Osd.qml:122`). Two mechanisms, and only one of them is measured here. `Bar.qml:34` is quiet because `undefined * 2` is **NaN** (`typeof "number"`), which is a legal double — the pill height was broken, not fine. The rest is a difference in the engine's write path, and it does not reproduce off QuickShell: nine sites fed `undefined` in pure Qt 6.12.1 on this host printed nothing at all, whether through a binding, a literal or an imperative write. The decisive evidence is therefore not which line stayed quiet but that `Osd.qml:121` and `122` are the same object at the same instant reading the same source — if `122` received `undefined`, `121` did too. Silence at an assignment site is not a passing grade, which is why the fix is a rename and not a log filter.
+
+**The fix is a name.** `quickshell/theme/Palette.qml` → `CatPalette.qml`, the `singleton` line follows it, and 32 reads plus two planted literals in `tools/verify.sh` (the `hex-colour` and `write-only` plants) move to `CatPalette.*`. `GENERATED_FILES` is untouched, and `theme/qmldir` keeps the house `0.0` version — measured that the same file with `singleton CatPalette 1.0` reads identically, so the choice is format consistency with the other three `qmldir`s rather than a Qt constraint.
+
+**The new gate step is `singleton names`** (this row, same group, riding PR #11 like `positioner size` did). A scanner cannot see a name the runtime owns, so the row runs a probe: every `singleton <Name>` in `quickshell/*/qmldir` is fed to a generated `TestCase` that imports **only** `QtQuick`/`QtTest` and prints `typeof <Name>`; a declared name must read `undefined`, and `Qt` is the in-probe control that must read `object` — without it the row could pass on an empty answer. The probe is generated under `tools/out/qml-singleton/`, run under `env -i` with `QT_QPA_PLATFORM=offscreen`, and the sandbox is removed before the verdict prints. This is the first gate row that *launches* a Qt binary rather than reading its type info, so `docs/isolation-and-testing.md` carries the source row and the runner is deliberately absent from `REQUIRED_BINS`: no Qt6 runner (or one that reports QtTest 5) prints `SKIP`, and `--break "singleton names"` then says the planted fault cannot be measured.
+
+```
+PASS | QML parameters + view clauses | singleton names | singleton names: 3 qmldir singleton name(s) read as undefined under a bare QtQuick import (Qt control reads object, runner is Qt6, no repo import in the probe)
+GATE: PASS (30 pass, 5 skip)   exit 0
+
+FAIL | QML parameters + view clauses | singleton names | shadowed-singleton guard -> Palette is exported by QtQuick (typeof Palette = object), so the shell cannot use it as a singleton name
+GATE: FAIL (1 check(s) failed, 29 pass, 5 skip)   exit 1
+```
+
+The plant writes `singleton Palette 0.0 Palette.qml` into a `qmldir` copy under `tools/out/break/qml-name-root/`, proves the line landed, and requires the FAIL to name `Palette` — the exact name the shipped tree used, so the plant is the incident rather than an invented case. Three neighbours were re-proven in the same tree: `OSD sources` → `hex-colour -> 1 inline hex colour(s)` (its plant edits `CatPalette.crust` now), `UI state` → `write-only -> Ui.osdKind is written by a widget but never read` (same), `notification claim` → all fourteen plants still naming their own guard; each at `GATE: FAIL (1 check(s) failed, 29 pass, 5 skip)`.
+
+**Boundary that stays.** The row proves the name is free against this host's Qt6 table; it does not prove a colour reaches the screen. QuickShell ships `linktarget` only, so that stays the owner's live run, and the check that closes it is the render itself: pills filled, bar text in the palette colours, no `Unable to assign` burst.
+
+## After merge: the second defect only a live run could show (2027-01-02)
+
+The owner's second run got past the load and into the render. The config mounted every surface, and the log was a burst of `Unable to assign [undefined] to QColor` / `to QString` / `to double` at one line per colour and font in the shell — while the bar showed no pill faces at all. `docs/tasks/T011-notifications.md` carries the live-check steps this defect was blocking.
+
+**Root cause: the singleton's name was already taken.** `import QtQuick` exports a QML type named `Palette` (`QQuickPalette`, registered inside `libQt6Quick.so.6`, which is why the name appears in no installed `.qmltypes` and no grep could have found it). That ambient name wins over the singleton `theme/qmldir` declares, so in `Bar.qml`, `Osd.qml` and `Notifications.qml` the identifier `Palette` was QtQuick's object and **every** member read came back `undefined`. Measured on this host with the three shipped theme files copied into `tools/out/` and run under `env -i` with `QT_QPA_PLATFORM=offscreen`:
+
+| probe | result |
+| --- | --- |
+| `typeof Palette` with **no** theme import at all | `object`, and `String(Palette)` = `QtQuick/Palette`; `Palette.text` = `undefined` |
+| shipped `theme/` copy, name read bare | `text/crust/accent/surface/border/uiFont/uiFontSize/monoFontSize` all `undefined` |
+| same copy, singleton renamed (`CatPalette`) | `#cdd6f4 / #11111b / Noto Sans / 11 / 11` |
+| same copy, `import "theme" as Cat` → `Cat.Palette.text` | `#cdd6f4` |
+| theme import moved **before** `import QtQuick` | still `QtQuick/Palette` — order does not change the winner |
+| `Theme {}` instantiated directly | `#cdd6f4`, `uiFontSize = 11` |
+
+So the generated `theme/Theme.qml` and the `pragma Singleton` + `qmldir` mechanism are both exonerated: the only defect was the name at the point of use. The blast radius is 32 reads — `Bar.qml` 14, `Osd.qml` 10, `Notifications.qml` 8 — and the shell's other two singletons are unaffected (`typeof Ui` and `typeof CoreClient` under a bare `import QtQuick` both read `undefined`, i.e. free).
+
+**Why the silent lines are not healthy lines.** Sorting the 32 sites by assignment target reproduces the owner's log exactly, with no exception: silent are `Rectangle.color` (`Bar.qml:33`, `Osd.qml:121`, `156`, `162`) and `Rectangle.height` (`Bar.qml:34`); reporting are every `Text.color`, every `font.family` and `font.pointSize`, and the one grouped property `border.color` (`Osd.qml:122`). Two mechanisms, and only one of them is measured here. `Bar.qml:34` is quiet because `undefined * 2` is **NaN** (`typeof "number"`), which is a legal double — the pill height was broken, not fine. The rest is a difference in the engine's write path, and it does not reproduce off QuickShell: nine sites fed `undefined` in pure Qt 6.12.1 on this host printed nothing at all, whether through a binding, a literal or an imperative write. The decisive evidence is therefore not which line stayed quiet but that `Osd.qml:121` and `122` are the same object at the same instant reading the same source — if `122` received `undefined`, `121` did too. Silence at an assignment site is not a passing grade, which is why the fix is a rename and not a log filter.
+
+**The fix is a name.** `quickshell/theme/Palette.qml` → `CatPalette.qml`, the `singleton` line follows it, and 32 reads plus two planted literals in `tools/verify.sh` (the `hex-colour` and `write-only` plants) move to `CatPalette.*`. `GENERATED_FILES` is untouched, and `theme/qmldir` keeps the house `0.0` version — measured that the same file with `singleton CatPalette 1.0` reads identically, so the choice is format consistency with the other three `qmldir`s rather than a Qt constraint.
+
+**The new gate step is `singleton names`** (this row, same group, riding PR #11 like `positioner size` did). A scanner cannot see a name the runtime owns, so the row runs a probe: every `singleton <Name>` in `quickshell/*/qmldir` is fed to a generated `TestCase` that imports **only** `QtQuick`/`QtTest` and prints `typeof <Name>`; a declared name must read `undefined`, and `Qt` is the in-probe control that must read `object` — without it the row could pass on an empty answer. The probe is generated under `tools/out/qml-singleton/`, run under `env -i` with `QT_QPA_PLATFORM=offscreen`, and the sandbox is removed before the verdict prints. This is the first gate row that *launches* a Qt binary rather than reading its type info, so `docs/isolation-and-testing.md` carries the source row and the runner is deliberately absent from `REQUIRED_BINS`: no Qt6 runner (or one that reports QtTest 5) prints `SKIP`, and `--break "singleton names"` then says the planted fault cannot be measured.
+
+```
+PASS | QML parameters + view clauses | singleton names | singleton names: 3 qmldir singleton name(s) read as undefined under a bare QtQuick import (Qt control reads object, runner is Qt6, no repo import in the probe)
+GATE: PASS (30 pass, 5 skip)   exit 0
+
+FAIL | QML parameters + view clauses | singleton names | shadowed-singleton guard -> Palette is exported by QtQuick (typeof Palette = object), so the shell cannot use it as a singleton name
+GATE: FAIL (1 check(s) failed, 29 pass, 5 skip)   exit 1
+```
+
+The plant writes `singleton Palette 0.0 Palette.qml` into a `qmldir` copy under `tools/out/break/qml-name-root/`, proves the line landed, and requires the FAIL to name `Palette` — the exact name the shipped tree used, so the plant is the incident rather than an invented case. Three neighbours were re-proven in the same tree: `OSD sources` → `hex-colour -> 1 inline hex colour(s)` (its plant edits `CatPalette.crust` now), `UI state` → `write-only -> Ui.osdKind is written by a widget but never read` (same), `notification claim` → all fourteen plants still naming their own guard; each at `GATE: FAIL (1 check(s) failed, 29 pass, 5 skip)`.
+
+**Boundary that stays.** The row proves the name is free against this host's Qt6 table; it does not prove a colour reaches the screen. QuickShell ships `linktarget` only, so that stays the owner's live run, and the check that closes it is the render itself: pills filled, bar text in the palette colours, no `Unable to assign` burst.
+
 ## Yellow-light choices
 
 - **`CoreClient` keeps the whole snapshot as one `var`.** Copying fields into declared properties would invent a surface the protocol doc has not agreed to; `refresh()` stores the reply and the only reader today is `daemonAlive`.
@@ -126,4 +196,4 @@ The plant lands on line 18 of the copy, which is the line the owner's error name
 
 ## Rollback
 
-Reverting this PR's squash commit removes: `quickshell/{shell.qml,bar/,osd/,services/,state/,theme/Palette.qml,theme/qmldir}`, the three rows with their helpers, scanners and break cases in `tools/verify.sh`, this doc, and the T008 lines in `docs/architecture.md` / `docs/isolation-and-testing.md` / `docs/ipc-protocol.md`. It also reverts `core/src/render.rs` and the two `render.rs` tests, which puts the duplicate `readonly property color text` back into `quickshell/theme/Theme.qml` (regenerate after checkout, or the `generated-in-sync` row reddens on the restored source). `docs/TASKS.md` returns to `T008 DOING |`, which turns the three new rows into `SKIP (T008 chưa DONE)` and the verdict back to 22 pass / 10 skip; `theme check` and `no-polling` are unaffected, and `OSD sources` never joined `REQUIRED_BINS` — it uses the `bash`/`grep`/`sed`/`awk`/`find`/`sort` set that was already declared. Nothing outside the repo is touched by any of this: every lint run reads only repo files plus `/usr/lib/qt6` type info, and writes only under `tools/out/`.
+Reverting this PR's squash commit removes: `quickshell/{shell.qml,bar/,osd/,services/,state/,theme/CatPalette.qml,theme/qmldir}`, the three rows with their helpers, scanners and break cases in `tools/verify.sh`, this doc, and the T008 lines in `docs/architecture.md` / `docs/isolation-and-testing.md` / `docs/ipc-protocol.md`. It also reverts `core/src/render.rs` and the two `render.rs` tests, which puts the duplicate `readonly property color text` back into `quickshell/theme/Theme.qml` (regenerate after checkout, or the `generated-in-sync` row reddens on the restored source). `docs/TASKS.md` returns to `T008 DOING |`, which turns the three new rows into `SKIP (T008 chưa DONE)` and the verdict back to 22 pass / 10 skip; `theme check` and `no-polling` are unaffected, and `OSD sources` never joined `REQUIRED_BINS` — it uses the `bash`/`grep`/`sed`/`awk`/`find`/`sort` set that was already declared. Nothing outside the repo is touched by any of this: every lint run reads only repo files plus `/usr/lib/qt6` type info, and writes only under `tools/out/`.

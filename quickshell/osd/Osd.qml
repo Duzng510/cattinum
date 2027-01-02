@@ -118,8 +118,8 @@ Item {
         radius: 8
         anchors.horizontalCenter: parent.horizontalCenter
         anchors.verticalCenter: parent.verticalCenter
-        color: Palette.crust
-        border.color: Palette.border
+        color: CatPalette.crust
+        border.color: CatPalette.border
         border.width: 1
 
         Behavior on opacity {
@@ -137,29 +137,29 @@ Item {
 
             Text {
                 text: Ui.osdKind
-                color: Palette.text
-                font.family: Palette.uiFont
-                font.pointSize: Palette.uiFontSize
+                color: CatPalette.text
+                font.family: CatPalette.uiFont
+                font.pointSize: CatPalette.uiFontSize
             }
 
             Text {
                 text: Ui.osdDetail
-                color: Palette.text_dim
-                font.family: Palette.monoFont
-                font.pointSize: Palette.monoFontSize
+                color: CatPalette.text_dim
+                font.family: CatPalette.monoFont
+                font.pointSize: CatPalette.monoFontSize
             }
 
             Rectangle {
                 width: column.width
                 height: 4
                 radius: 2
-                color: Palette.surface
+                color: CatPalette.surface
 
                 Rectangle {
                     width: column.width * Math.max(0, Math.min(1, Ui.osdFraction))
                     height: parent.height
                     radius: parent.radius
-                    color: Palette.accent
+                    color: CatPalette.accent
                 }
             }
         }

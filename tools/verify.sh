@@ -1642,6 +1642,92 @@ check_positioner_size() {
   check_positioner_size_impl .
 }
 
+# ---- the singleton names the shell declares, against the names QtQuick already owns ----
+
+# `import QtQuick` exports a type named `Palette` (`QQuickPalette`, registered inside libQt6Quick, which is
+# why it appears in no installed `.qmltypes` to grep). The ambient name wins over a singleton of the same
+# name declared by a directory the file imports, and reversing the two import lines does not change the
+# winner (measured on this host against the shipped `theme/qmldir`). The symptom is not an error: the
+# component mounts, every member read comes back `undefined`, and the widget renders with library defaults
+# while the only evidence is a runtime warning per assignment site. No static scan can see a name the
+# runtime owns, so the row asks the runtime: a name declared by a shell `qmldir` must read as `undefined`
+# under a probe that imports QtQuick and nothing from this repo.
+qml_probe_bin() {
+  local c
+  for c in /usr/lib/qt6/bin/qmltestrunner "$(command -v qmltestrunner 2>/dev/null)"; do
+    [ -n "$c" ] && [ -x "$c" ] || continue
+    printf '%s' "$c"
+    return 0
+  done
+  return 1
+}
+
+check_singleton_names_impl() {
+  local root="${1:-.}" runner dir probe out payload n name seen rc sep problems=() names=()
+  runner="$(qml_probe_bin)" || { printf 'no Qt6 qmltestrunner on this host\n'; return 2; }
+  while IFS= read -r n; do
+    [ -n "$n" ] && names+=("$n")
+  done < <(grep -h '^singleton ' "$root"/quickshell/*/qmldir 2>/dev/null \
+    | awk '$1 == "singleton" && $2 ~ /^[A-Za-z_][A-Za-z0-9_]*$/ { print $2 }' | sort -u)
+  [ ${#names[@]} -gt 0 ] || { printf 'no singleton declared in %s/quickshell/*/qmldir while T008 is open\n' "$root"; return 1; }
+
+  dir="$OUT/qml-singleton"
+  rm -rf -- "$dir"
+  mkdir -p "$dir" || { printf 'cannot write the singleton-name sandbox\n'; return 1; }
+  probe="$dir/probe.qml"
+  {
+    printf 'import QtQuick\nimport QtTest\n\nTestCase {\n    name: "SingletonNames"\n\n'
+    printf '    function test_probe() {\n        var names = ['
+    sep=""
+    for n in "${names[@]}" Qt; do
+      printf '%s"%s"' "$sep" "$n"
+      sep=","
+    done
+    printf '];\n        for (var i = 0; i < names.length; i++)\n'
+    printf '            console.log("QMLNAME " + names[i] + " " + eval("typeof " + names[i]));\n    }\n}\n'
+  } > "$probe" || { printf 'cannot write the QtQuick probe\n'; return 1; }
+
+  # env -i: the verdict must come from the installed Qt6 table, not from a QML import path this session
+  # happens to carry. offscreen because a runner that needs a display is a runner this gate cannot start.
+  out="$(env -i PATH="$PATH" HOME="$HOME" QT_QPA_PLATFORM=offscreen "$runner" -input "$probe" 2>&1)"
+  rc=$?
+  rm -rf -- "$dir"
+
+  [ "$rc" -eq 0 ] || { printf 'the QtQuick runner exited %d\n' "$rc"; return 1; }
+  printf '%s\n' "$out" | grep -q 'Using QtTest library 6\.' || {
+    printf 'no Qt6 test runner behind %s\n' "$runner"
+    return 2
+  }
+  # QtTest prefixes every console line with its own record (`QDEBUG : runner::Suite::fn() qml: `), so the
+  # payload is taken by shape rather than by field position.
+  payload="$(printf '%s\n' "$out" | grep -a -o 'QMLNAME [A-Za-z_][A-Za-z0-9_]* [a-z]*' || true)"
+  # The control is what keeps the row from passing on an empty answer: the probe must have evaluated and
+  # must be able to report a name as taken.
+  printf '%s\n' "$payload" | grep -qx 'QMLNAME Qt object' || {
+    printf 'the QtQuick probe printed no verdict\n'
+    return 1
+  }
+
+  for name in "${names[@]}"; do
+    seen="$(printf '%s\n' "$payload" | awk -v want="$name" '$2 == want { print $3 }' | head -1)"
+    if [ -z "$seen" ]; then
+      problems+=("$name: the probe printed no line for it")
+    elif [ "$seen" != "undefined" ]; then
+      problems+=("$name is exported by QtQuick (typeof $name = $seen), so the shell cannot use it as a singleton name")
+    fi
+  done
+  if [ ${#problems[@]} -gt 0 ]; then
+    printf '%s\n' "${problems[@]}"
+    return 1
+  fi
+  printf 'singleton names: %d qmldir singleton name(s) read as undefined under a bare QtQuick import (Qt control reads object, runner is Qt6, no repo import in the probe)\n' "${#names[@]}"
+  return 0
+}
+
+check_singleton_names() {
+  check_singleton_names_impl .
+}
+
 check_osd_sources_impl() {
   local root="${1:-.}" lint types shim f hits problems=() n hex dup primed spawns=()
   lint="$(qml_lint_bin)" || { printf 'no Qt6 qmllint on this host\n'; return 2; }
@@ -2619,6 +2705,7 @@ add_spec "OSD sources" "UI state" "T010" check_ui_state
 add_spec "QML parameters + view clauses" "QML parameters" "T008" check_qml_parameters
 add_spec "QML parameters + view clauses" "view clauses" "T008" check_view_clauses
 add_spec "QML parameters + view clauses" "positioner size" "T008" check_positioner_size
+add_spec "QML parameters + view clauses" "singleton names" "T008" check_singleton_names
 
 add_spec "Screenshot + pidfile" "screenshot" "T017" check_unimplemented
 
@@ -2641,6 +2728,7 @@ break_supported() {
     "daemon lifecycle"|"launcher handoff"|"IPC client") return 0 ;;
     "OSD sources"|"QML parameters"|"view clauses") return 0 ;;
     "positioner size") return 0 ;;
+    "singleton names") return 0 ;;
     "UI state") return 0 ;;
     "notification claim") return 0 ;;
   esac
@@ -2875,7 +2963,7 @@ break_eval() {
           hex-colour)
             # A `%` delimiter: the replacement itself starts with a `#`, which would close an `s#..#`
             # expression and leave sed reporting a bad option instead of planting the colour.
-            sed -i 's%^        color: Palette.crust$%        color: "#f5e0dc"%' "$fake/quickshell/osd/Osd.qml"
+            sed -i 's%^        color: CatPalette.crust$%        color: "#f5e0dc"%' "$fake/quickshell/osd/Osd.qml"
             grep -qF 'color: "#f5e0dc"' "$fake/quickshell/osd/Osd.qml" || {
               printf 'the fixture did not plant an inline colour\n'
               return 1
@@ -2952,9 +3040,9 @@ break_eval() {
           write-only)
             # The reader goes and a direct write appears: osdKind stays declared and stays touched from
             # outside, so only the read/write distinction can catch it.
-            sed -i 's#^                text: Ui\.osdKind$#                text: Palette.text#' "$fake/quickshell/osd/Osd.qml"
+            sed -i 's#^                text: Ui\.osdKind$#                text: CatPalette.text#' "$fake/quickshell/osd/Osd.qml"
             sed -i 's#^        onTriggered: Ui\.hideOsd()$#        onTriggered: { Ui.osdKind = "orphan"; Ui.hideOsd() }#' "$fake/quickshell/osd/Osd.qml"
-            landed 'text: Palette.text' "$fake/quickshell/osd/Osd.qml" || return 1
+            landed 'text: CatPalette.text' "$fake/quickshell/osd/Osd.qml" || return 1
             landed 'Ui.osdKind = "orphan"' "$fake/quickshell/osd/Osd.qml" || return 1
             grep -qF 'text: Ui.osdKind' "$fake/quickshell/osd/Osd.qml" && {
               printf 'the fixture left the osdKind reader in place\n'
@@ -3269,6 +3357,34 @@ break_eval() {
         return 0
       }
       printf 'positioner-size guard -> %s\n' "$(printf '%s' "$out" | head -1)"
+      return 1
+      ;;
+    "singleton names")
+      if ! qml_probe_bin >/dev/null 2>&1; then
+        printf 'no Qt6 qmltestrunner on this host: the planted fault cannot be measured\n'
+        return 1
+      fi
+      local fake="$OUT/break/qml-name-root" rc out
+      rm -rf -- "$fake"
+      mkdir -p "$fake/quickshell/theme" || {
+        printf 'cannot write the singleton-name break sandbox\n'
+        return 1
+      }
+      # The name the shell shipped before the live session showed QtQuick owns it. Only a qmldir is
+      # copied, because that is the whole input the row reads.
+      printf 'module cattinum.theme\n\nsingleton Palette 0.0 Palette.qml\nTheme 0.0 Theme.qml\n' > "$fake/quickshell/theme/qmldir"
+      grep -qF 'singleton Palette 0.0 Palette.qml' "$fake/quickshell/theme/qmldir" || {
+        printf 'the fixture did not declare a singleton under a name QtQuick owns\n'
+        return 1
+      }
+      out="$(check_singleton_names_impl "$fake" 2>&1)"
+      rc=$?
+      [ "$rc" -ne 0 ] || { printf 'the row stayed green with the shadowed name planted\n'; return 0; }
+      printf '%s\n' "$out" | grep -qF 'Palette is exported by QtQuick' || {
+        printf 'the guard named shadowed-singleton never fired, only: %s\n' "$(printf '%s' "$out" | head -2 | tr '\n' ';' | sed 's/;$//')"
+        return 0
+      }
+      printf 'shadowed-singleton guard -> %s\n' "$(printf '%s' "$out" | head -1)"
       return 1
       ;;
     "render byte-stable")

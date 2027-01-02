@@ -133,8 +133,8 @@ PanelWindow {
                 width: 320
                 height: body.implicitHeight + 20
                 radius: 8
-                color: Palette.crust
-                border.color: Palette.border
+                color: CatPalette.crust
+                border.color: CatPalette.border
                 border.width: 1
 
                 Column {
@@ -148,18 +148,18 @@ PanelWindow {
                         width: body.width
                         elide: Text.ElideRight
                         text: card.modelData.summary
-                        color: Palette.text
-                        font.family: Palette.uiFont
-                        font.pointSize: Palette.uiFontSize
+                        color: CatPalette.text
+                        font.family: CatPalette.uiFont
+                        font.pointSize: CatPalette.uiFontSize
                     }
 
                     Text {
                         width: body.width
                         elide: Text.ElideRight
                         text: card.modelData.body
-                        color: Palette.text_dim
-                        font.family: Palette.uiFont
-                        font.pointSize: Palette.uiFontSize
+                        color: CatPalette.text_dim
+                        font.family: CatPalette.uiFont
+                        font.pointSize: CatPalette.uiFontSize
                     }
                 }
 

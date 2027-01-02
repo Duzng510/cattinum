@@ -32,7 +32,7 @@ core/          Cargo.toml · Cargo.lock · src/{lib,main,render,theme}.rs · tes
 hypr/          hyprland.lua (hand-written entry) · config/{appearance,animations}.lua · config/profiles/*.lua (generated)
                planned, hand-written: config/{keybinds,variables}.lua (T015)
 quickshell/    shell.qml (T008) · bar/Bar.qml · osd/Osd.qml · theme/Theme.qml (generated) ·
-               services/CoreClient.qml · state/Ui.qml · theme/Palette.qml (the last three singletons with a qmldir)
+               services/CoreClient.qml · state/Ui.qml · theme/CatPalette.qml (the last three singletons with a qmldir)
                planned: controlcenter/ · notifications/ · wallpaper/
 terminal/      ghostty/config · ghostty/profiles/*.conf · starship.toml · fastfetch/cattinum.jsonc (generated)
 theme/         catppuccin-mocha.toml          ← single source of truth for colour
@@ -105,17 +105,19 @@ Ownership, in the only directions the later rows may use:
 
 | Object | Owns | Reads | Must not |
 | --- | --- | --- | --- |
-| `bar/Bar.qml` | layout and strings | `Hyprland.workspaces`, `CoreClient.daemonAlive`, `SystemClock`, `Palette.*` | read a file, spawn a process, invent a snapshot field |
+| `bar/Bar.qml` | layout and strings | `Hyprland.workspaces`, `CoreClient.daemonAlive`, `SystemClock`, `CatPalette.*` | read a file, spawn a process, invent a snapshot field |
 | `osd/Osd.qml` | the flash decision | `Pipewire.defaultAudioSink`/`defaultAudioSource`, two backlight `FileView`s, `CATTINUM_BACKLIGHT` | call `Ui.showOsd` for a first read or an unchanged value |
 | `services/CoreClient.qml` | the socket and the last reply | `hello`, `snapshot` | send a name the protocol doc has not agreed to |
 | `state/Ui.qml` | that a card was asked for | — | read a device |
-| `notifications/Notifications.qml` | the notification cards and the bus-name guard | `NotificationServer.trackedNotifications`, one `busctl` `ListNames` answer, `Palette.*` | construct the server before the ask answers, or claim a name the reply says is owned |
+| `notifications/Notifications.qml` | the notification cards and the bus-name guard | `NotificationServer.trackedNotifications`, one `busctl` `ListNames` answer, `CatPalette.*` | construct the server before the ask answers, or claim a name the reply says is owned |
 
 The OSD is device-driven, not key-driven (ADR 0003): the card appears because a value changed, so a change made by a slider app or a hardware key flashes it just the same, and a missing tool or an unchanged value flashes nothing. The two halves of that rule are graded in `OSD sources` — the sources watched, and the baseline guard ordered before the `Ui.showOsd(` call site in `Osd.qml`. Counting that call site is not one of them: it belongs to `UI state`, the row that owns `state/Ui.qml`.
 
 Bar's CPU/RAM cells print `—`. The snapshot answers today carry no telemetry (`docs/ipc-protocol.md`), and a field is added in the PR that produces it, so T016 lands the sampler and the reader together.
 
 The bar's height is not written down anywhere. `bar/Bar.qml` is a `Row`, and a Positioner computes its implicit size from its children plus `padding`, so that number is what `shell.qml`'s `exclusiveZone` reads; assigning `implicitHeight` there would be a read-only error that aborts the entire config load, which `qmllint` does not report. The `positioner size` row scans for it.
+
+A shell singleton may not take a name `QtQuick` already exports. `import QtQuick` brings a type named `Palette` with it, and that ambient name wins over a singleton of the same name declared by an imported directory — the widget still mounts while every member read arrives as `undefined`, which is how the palette reached the live session as invisible pills. The theme singleton is therefore `CatPalette`, and the `singleton names` row asks the Qt6 runtime whether each declared name is free.
 
 How the QML is judged, and where that judge is blind, is in `docs/isolation-and-testing.md`; §7's rule that `qmllint` + `theme check` are the only automatic judges of appearance is unchanged, and looking like the mood board is still **Manual AC**.
 
