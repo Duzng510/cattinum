@@ -11,7 +11,7 @@ The NDJSON contract between `cattinum-core` and everything that talks to it. `do
 | `quickshell/bar/Bar.qml` through `quickshell/services/CoreClient.qml` | T008 | the `hello` and `snapshot` replies, and today only `daemonAlive` from them |
 | the same client's CPU/RAM cells | T016 | the telemetry fields, once a snapshot carries them |
 
-Nothing else. §8 lists "the bus currently feeds only a bar" as an open item owned by the owner, and T008, which put that bar on disk, does not settle it: the message set below is the plumbing a daemon needs to answer a request, not a feature surface. `subscribe`, `set_profile` and any other name live in *Reserved* until the row that produces them exists, and a row may not emit or read a Reserved name before its own PR. The `OSD sources` row greps the client's request names against the closed set in *Requests*, so a name cannot enter the code before it enters this file.
+Nothing else. §8 lists "the bus currently feeds only a bar" as an open item owned by the owner, and T008, which put that bar on disk, does not settle it: the message set below is the plumbing a daemon needs to answer a request, not a feature surface. `subscribe`, `set_profile` and any other name live in *Reserved* until the row that produces them exists, and a row may not emit or read a Reserved name before its own PR. The `IPC client` row (T009, the row that owns `quickshell/services/CoreClient.qml`) reads this file's *Requests*, *Replies* and *Errors* tables and requires the client, `core/src/protocol.rs` and the document to name the same sets, then sends the frames it assembled to a real daemon and requires the answers to match the field table; it scans the same Reserved list out of the code. So a name cannot enter the client before it enters this file, and a field this file promises but the daemon never emits cannot stay promised.
 
 ## Transport
 
@@ -33,7 +33,7 @@ Both modes run the same loop, the same parser and the same dispatch; only the pe
 
 ## Requests
 
-Every request carries `"type"`; the closed set the daemon answers today is `hello` and `snapshot`. An optional `"id"` (integer or string) is echoed back into the answer so a client that pipelines requests can match them — the daemon never allocates one and never interprets it.
+Every request carries `"type"`; the closed set the daemon answers today is `hello` and `snapshot`. An optional `"id"` (integer or string) is echoed back into the answer so a client that pipelines requests can match them — the daemon never allocates one and never interprets it. Matching is the client's job and it has to be a real match: `CoreClient.qml` keeps the ids it has asked and not been answered for, and drops a reply whose `id` it never issued, so a torn or foreign line cannot be read as a live daemon. The release happens before the client looks at the body, because an `error` answer echoes an id too and has no reply to dispatch. The `IPC client` row requires both halves.
 
 | Request | Purpose |
 | --- | --- |
@@ -86,3 +86,5 @@ A stale `core.sock` left by a killed daemon does not block the next start: `bind
 ## Versioning
 
 `protocol` is a single integer, bumped in `protocol::PROTOCOL` and here in the same commit. Adding an optional field or a new request type does not bump it; renaming, removing, or changing what a field means does. `hello` is how a client asks before it trusts an answer.
+
+A client pins the revision it was written against instead of adopting whatever answers it: `CoreClient.qml` declares `expectedProtocol`, and the `IPC client` row requires that literal to equal `protocol::PROTOCOL`. On a mismatch the client sets `protocolMismatch`, keeps the socket open, and interprets nothing else from that daemon — the fact belongs on the bar, not as a shell that stops. The literal is written out because QML cannot import a Rust constant, which is exactly why the row compares the two numbers rather than trusting either alone.

@@ -64,7 +64,7 @@ The active profile is a fact on disk, read at config load:
 | --- | --- | --- |
 | `$XDG_STATE_HOME/cattinum/profile` | the generator and `scripts/toggle-profile.sh` (T022) | `hypr/hyprland.lua` (falls back to `beauty` on anything unreadable) |
 | `$XDG_RUNTIME_DIR/cattinum/hypr.sig` | `scripts/start-session.sh` (T007) — the only writer in a session's life | `scripts/toggle-profile.sh`, which **only compares** it and refuses to reload on a mismatch or a missing file |
-| `$XDG_RUNTIME_DIR/cattinum/core.sock` | the daemon (creates on start, removes on shutdown) | `quickshell/services/CoreClient.qml` (T008) — the only client today, and `docs/ipc-protocol.md` is its contract |
+| `$XDG_RUNTIME_DIR/cattinum/core.sock` | the daemon (creates on start, removes on shutdown) | `quickshell/services/CoreClient.qml` (written in T008, owned by the `IPC client` row in T009) — the only client today, and `docs/ipc-protocol.md` is its contract |
 | `$XDG_RUNTIME_DIR/cattinum/core.pid` | `scripts/start-session.sh` (T007) — writes on start, removes on teardown | `scripts/start-session.sh` only, and by argv, not by `kill -0` |
 | `$XDG_STATE_HOME/cattinum/wallpaper-candidates`, `picker` | `scripts/set-wallpaper.sh` (T019/T020) | `Wallpaper.qml`, `WallpaperPicker.qml` |
 
@@ -115,6 +115,20 @@ The OSD is device-driven, not key-driven (ADR 0003): the card appears because a 
 Bar's CPU/RAM cells print `—`. The snapshot answers today carry no telemetry (`docs/ipc-protocol.md`), and a field is added in the PR that produces it, so T016 lands the sampler and the reader together.
 
 How the QML is judged, and where that judge is blind, is in `docs/isolation-and-testing.md`; §7's rule that `qmllint` + `theme check` are the only automatic judges of appearance is unchanged, and looking like the mood board is still **Manual AC**.
+
+## The bus client (T009)
+
+`services/CoreClient.qml` is the shell's one connection, and the `IPC client` row owns it. Three rules from `docs/ipc-protocol.md` now live in its code:
+
+| Rule | Shape in the client | Why the daemon cannot be trusted to cover it |
+| --- | --- | --- |
+| revision | `expectedProtocol`, and a mismatch sets `protocolMismatch` instead of being interpreted | a client that adopts whatever version answers it has nothing to check |
+| correlation | a `waiting` table of ids it issued; an answer whose id is unknown is dropped, and the id is released before either answer kind is dispatched | a torn or foreign line would declare the daemon alive, and a refusal that keeps its id waiting strands a request the client will never re-send |
+| recovery | `refresh()` writes `bus.connected = true` when the socket is closed, so the next event that already wakes the shell is the connect attempt | a daemon that died and came back leaves a closed fd, and §0 forbids a timer that polls for it |
+
+The row reads the frame names out of the document, out of `core/src/protocol.rs` and out of this file, requires the three sets to be equal, then sends the frames it assembled to the built daemon and checks each answer field by field — which is how a promise in the table that the code never keeps becomes a red row instead of a live bug.
+
+What it cannot prove is stated in the file rather than assumed: whether a running session actually recovers through the third rule is a `--live` observation, because QML cannot be executed here (QuickShell's plugins are static linktargets, so no runner can import `Quickshell.Io`). The gate proves the write accessor exists, that the reconnect is event-driven, and that the frames on the wire are the documented ones.
 
 ## Module ownership (§2)
 
