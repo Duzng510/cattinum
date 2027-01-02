@@ -1,5 +1,7 @@
 # T011 — The notification surface and the guard that decides whether it may own the bus name
 
+> **Status: `DONE` on `main`, with a regression fixed separately.** The row merged, but the shipped tree never showed a card: a `WlrLayershell.namespace` on the OSD's `FloatingWindow` aborted the config cascade before this surface existed, and the stack was never given an implicit size. Both are fixed on `fix/t011-osd-namespace-and-card-size` (**PR #12**), which also corrects the falsified measurements in this file — see *Regression* at the bottom. `docs/TASKS.md` is unchanged.
+
 ## Delivered
 
 - `quickshell/notifications/Notifications.qml` (190 lines) + `quickshell/notifications/qmldir` — a `PanelWindow` on the top-right that hosts nothing until a notification arrives, and the one guard §214 asks for: **before the server object exists**, the file asks the session bus `org.freedesktop.DBus.ListNames` and only if `org.freedesktop.Notifications` is not in the answer does it let the server be constructed. If the name already has an owner, the shell yields, logs, and leaves the other server alone — no replace-owner, no second notification daemon on the session.
@@ -139,7 +141,7 @@ What follows for this row: the geometry table above stands, and the card half is
 
 ## Regression: the config cascade was aborted before the guard existed (2027-01-02)
 
-Owner ruling after the re-check: `T011` stays `DONE` on `main` and its registry row is untouched; the fix goes on its own branch `fix/t011-osd-namespace-and-card-size` off `main`, as its own PR.
+Owner ruling after the re-check: `T011` stays `DONE` on `main` and its registry row is untouched; the fix goes on its own branch off `main` as its own PR — **PR #12** (`fix/t011-osd-namespace-and-card-size`), fix commit `f6c0ca8`. PR #11's description was rewritten with `gh pr edit` to drop the two falsified claims there too.
 
 **Cause 1 — a `WlrLayershell` clause on a window that has no layer surface.** `shell.qml:44` wrote `WlrLayershell.namespace: "cattinum-osd"` inside the OSD's `FloatingWindow { }`. A `FloatingWindow` is an xdg toplevel, so there is no `zwlr_layer_surface` for the attachment to bind, and QuickShell 0.3.2 does not report that: the config cascade aborts **silently** — no `WARN scene`, no `ERROR`, `Configuration Loaded` still prints — and every object declared after that line never exists. `Notifications {}` is declared after it, so the guard, the ask, the `Loader` and the whole surface were absent; the `Process` probe never spawned, which is why `asked`, `ownerTaken` and `mayClaim` all sat at their declared `false` and no yield line was ever written. This is the same failure class `docs/SPEC.md` §263 records for a clause placed on the wrong object: the linter is silent and the loss is everything downstream. Measured by bisection on copies under `tools/out/` (configs A–I, each removing one clause): deleting only `shell.qml:44` restored the claim — `busctl --address=<private> status org.freedesktop.Notifications` → `PID=` the `qs` pid — and produced a `cattinum-notifications` layer row.
 
