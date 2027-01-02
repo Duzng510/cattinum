@@ -1740,9 +1740,19 @@ check_singleton_names() {
 # allowed to set its height. Nested window declarations are not graded (none exist in this tree).
 QML_WINDOW_AWK='
 function strip(s) { gsub(/"[^"]*"/, "S", s); gsub(/\/\/.*/, "", s); return s }
-FNR == 1 { win = ""; depth = 0 }
+FNR == 1 { win = ""; depth = 0; blk = 0 }
 {
-  line = strip($0)
+  # Block comments are blanked with state: a clause inside one must not hide from the scan, and a clause
+  # commented out must not raise a hit.
+  raw = $0
+  if (blk) {
+    if (match(raw, /\*\//)) { raw = substr(raw, RSTART + RLENGTH); blk = 0 } else { raw = "" }
+  }
+  if (match(raw, /\/\*/)) {
+    head = substr(raw, 1, RSTART - 1); rest = substr(raw, RSTART + 2)
+    if (match(rest, /\*\//)) raw = head substr(rest, RSTART + RLENGTH); else { raw = head; blk = 1 }
+  }
+  line = strip(raw)
   if (line ~ /anchors[ \t]*:[ \t]*\[/)
     printf "%s:%d: anchors written as a list, which anchors nothing (the type is four bools: anchors.top: true)\n", FILENAME, FNR
   opn = gsub(/\{/, "{", line); clos = gsub(/\}/, "}", line)
@@ -1753,6 +1763,8 @@ FNR == 1 { win = ""; depth = 0 }
       windline = FNR; startdepth = depth; has_w = 0; has_h = 0; badsize = ""
     }
   } else {
+    if (win == "FloatingWindow" && depth > startdepth && line ~ /WlrLayershell[ \t]*\./)
+      printf "%s:%d: FloatingWindow carries a WlrLayershell attachment, which has no layer-shell surface to bind and aborts the config load without an error\n", FILENAME, FNR
     if (depth == startdepth + 1) {
       if (line ~ /^[ \t]*implicitWidth[ \t]*:/) has_w = 1
       if (line ~ /^[ \t]*implicitHeight[ \t]*:/) has_h = 1
@@ -1783,7 +1795,7 @@ check_window_geometry_impl() {
     printf '%s\n' "$hits"
     return 1
   fi
-  printf 'window geometry: %d QML file(s) and %d window object(s), every window naming implicitWidth and implicitHeight at its own level, no anchors list, no direct window size\n' "${#files[@]}" "$nwin"
+  printf 'window geometry: %d QML file(s) and %d window object(s), every window naming implicitWidth and implicitHeight at its own level, no anchors list, no direct window size, no WlrLayershell on a FloatingWindow\n' "${#files[@]}" "$nwin"
   return 0
 }
 
@@ -2487,6 +2499,35 @@ nc_holds() { # $1 = reply, $2 = name
   printf '%s\n' "$1" | tr ' \t' '\n\n' | grep -qxF -- "\"$2\""
 }
 
+# One Timer block per output line, with the braces counted after the comments go, so a handler written
+# two lines under its opener is still inside the text this row grades. A block that closes on its own
+# line is printed as that line.
+nc_timer_bodies() { # $1 = file
+  nc_code "$1" | awk '
+    {
+      line = $0
+      if (capturing) {
+        buf = buf " " line
+        depth += gsub(/\{/, "{", line) - gsub(/\}/, "}", line)
+        if (depth <= 0) {
+          print buf
+          capturing = 0
+          buf = ""
+        }
+        next
+      }
+      if (line ~ /(^|[ \t])Timer[ \t]*\{/) {
+        depth = gsub(/\{/, "{", line) - gsub(/\}/, "}", line)
+        buf = line
+        if (depth > 0) capturing = 1
+        else {
+          print buf
+          buf = ""
+        }
+      }
+    }'
+}
+
 # One private session bus, one answer per question, and the bus socket inside the sandbox so nothing here
 # can reach the session this shell runs in. $3 = the stub directory that goes first on PATH ("-" for the
 # real busctl), $4 = the reply file the stub prints; the environment is built here because `env -i` would
@@ -2604,11 +2645,27 @@ check_notification_claim_impl() {
       || problems+=("NotificationServer is constructed outside the deferred Component, so it is built at config load whatever the bus answers")
   fi
 
-  # A periodic re-ask would be the wake-up §5 bans, and it would also make the deferral a coin flip.
+  # A periodic re-ask would be the wake-up §208 bans, and it would also make the deferral a coin flip.
   grep -qE 'repeat:[[:space:]]*true' "$qml" \
     && problems+=("$NC_QML re-asks on a repeating timer")
-  grep -qE '^[[:space:]]*Timer[[:space:]]*\{' "$qml" \
-    && problems+=("$NC_QML keeps a Timer, so the answer it acts on is not the one the bus gave")
+  # §208's object is a wake-up that re-reads the world, not the countdown of an event the bus already
+  # handed over, and the deadline turns out to be this file's own job: QuickShell 0.3.2 delivers
+  # expireTimeout and closes nothing itself, so a card asked to die in 3s stayed up for 12s. A Timer is
+  # therefore allowed here only as a one-shot that starts no process, opens no socket and re-asks nothing.
+  local body
+  while IFS= read -r body; do
+    [ -n "$body" ] || continue
+    printf '%s\n' "$body" | grep -qE 'repeat:[[:space:]]*false' \
+      || problems+=("a Timer in $NC_QML does not say repeat: false, so it re-arms instead of expiring once")
+    printf '%s\n' "$body" | grep -qE 'Process|Socket|probe\.running' \
+      && problems+=("a Timer in $NC_QML starts a process or re-runs the bus ask, which is the polling §208 bans")
+  done < <(nc_timer_bodies "$qml")
+  # The clause the shipped defect walked past: everything above is about the bus name, so a card that
+  # never expired kept the row green. Both halves of a deadline have to be written down to be one.
+  grep -qE 'expireTimeout' "$qml" \
+    || problems+=("$NC_QML never reads expireTimeout, so a card has no deadline to keep")
+  grep -qE '\.expire\(\)' "$qml" \
+    || problems+=("$NC_QML never calls expire(), so a notification leaves only when a client or a click says so")
 
   local daemon
   daemon="$(command -v dbus-daemon 2>/dev/null)" \
@@ -2711,7 +2768,7 @@ check_notification_claim_impl() {
   rm -rf -- "$sb"
   [ "$rc" -eq 0 ] || return 1
 
-  printf 'notification claim: %s named once in %s and recorded in %s; the ask is a busctl ListNames on org.freedesktop.DBus by name with no ownership argument and no RequestName in the file; a private session bus owned by this row answered that argv with an owned token and without the interface, and RequestName returned primary owner; through a stub busctl the same argv returned the real reply shape with the name held, which the token rule reports as taken and ignores as %s.Echo; the server is constructed once inside a deferred Component, the loader opens it only after the ask answered, the yield logs and returns before the claim, and no bus process is left\n' \
+  printf 'notification claim: %s named once in %s and recorded in %s; the ask is a busctl ListNames on org.freedesktop.DBus by name with no ownership argument and no RequestName in the file; a private session bus owned by this row answered that argv with an owned token and without the interface, and RequestName returned primary owner; through a stub busctl the same argv returned the real reply shape with the name held, which the token rule reports as taken and ignores as %s.Echo; the server is constructed once inside a deferred Component, the loader opens it only after the ask answered, the yield logs and returns before the claim, the card deadline is a one-shot Timer that starts nothing, and no bus process is left\n' \
     "$iface" "$NC_QML" "$NC_DOC" "$iface"
   return 0
 }
@@ -3170,7 +3227,8 @@ break_eval() {
       # restore. The last one leaves the source laws clean and breaks the sandbox ask instead, which is how
       # the live half proves it is the bus answering and not the row agreeing with itself.
       for fault in no-file no-iface dup-iface no-doc abs-path-ask wrong-verb claim-in-ask \
-        claim-before-answer ungated-loader no-component timer-ask substring-match bare-equality \
+        claim-before-answer ungated-loader no-component timer-ask timer-poll timer-spawn \
+        timer-no-onshot no-expire-call no-timeout-read substring-match bare-equality \
         wrong-bus-target; do
         rm -rf -- "$fake"
         mkdir -p "$fake/docs/tasks"
@@ -3258,7 +3316,46 @@ break_eval() {
           timer-ask)
             sed -i 's#^    Loader {#    Timer { id: nag; interval: 5000; repeat: true; onTriggered: probe.running = true }\n\n    Loader {#' "$f"
             nc_landed 'Timer { id: nag' "$f" || return 1
-            want='keeps a Timer'
+            want='re-asks on a repeating timer'
+            ;;
+          timer-poll)
+            # The repeat flag is gone and the polling is not: a one-shot that re-runs the ask is still a
+            # wake-up, which is the difference this row now has to draw instead of banning the type.
+            sed -i 's#^    Loader {#    Timer { id: nag; interval: 5000; repeat: false; onTriggered: probe.running = true }\n\n    Loader {#' "$f"
+            nc_landed 'repeat: false; onTriggered: probe.running = true' "$f" || return 1
+            want='starts a process or re-runs the bus ask'
+            ;;
+          timer-spawn)
+            # Written without a command list on purpose: the argv this row extracts is the first one in the
+            # file, so a planted `command: [...]` would be reported as a broken ask rather than as a Timer
+            # that starts a subprocess, and the plant would name the wrong guard.
+            sed -i 's#^    Loader {#    Timer { id: nag; interval: 5000; repeat: false; onTriggered: nagProc.running = true; property Process nagProc: Process { } }\n\n    Loader {#' "$f"
+            nc_landed 'property Process nagProc: Process { }' "$f" || return 1
+            want='starts a process or re-runs the bus ask'
+            ;;
+          timer-no-onshot)
+            # The deadline form with the one thing missing: nothing says the timer stops after it fires.
+            sed -i 's#^    Loader {#    Timer {\n        id: nag\n        interval: 5000\n        onTriggered: console.log("tick")\n    }\n\n    Loader {#' "$f"
+            nc_landed 'onTriggered: console.log("tick")' "$f" || return 1
+            want='does not say repeat: false'
+            ;;
+          no-expire-call)
+            # dismiss() closes the card too, but tells the client the user answered it, so the expiry a
+            # client asked for is not the expiry that happened.
+            sed -i 's#card\.modelData\.expire()#card.modelData.dismiss()#' "$f"
+            grep -qF 'card.modelData.expire()' "$f" && {
+              printf 'the fixture left the expire() call in place\n'
+              return 1
+            }
+            want='never calls expire()'
+            ;;
+          no-timeout-read)
+            sed -i 's/expireTimeout/timeoutMs/g' "$f"
+            grep -qF 'expireTimeout' "$f" && {
+              printf 'the fixture left expireTimeout in place\n'
+              return 1
+            }
+            want='never reads expireTimeout'
             ;;
           substring-match)
             sed -i 's#word === token#reply.indexOf(name) !== -1#' "$f"
@@ -3454,7 +3551,7 @@ break_eval() {
       ;;
     "window geometry")
       local fake="$OUT/break/qml-window-root" missed="" fault rc out want
-      for fault in list-anchors no-implicit-size deprecated-size; do
+      for fault in list-anchors no-implicit-size deprecated-size layershell-on-floating; do
         want=""
         # A fresh copy per fault: these plants edit the shipped windows and the row reads the tree it is
         # given, so the copy is the restore.
@@ -3491,6 +3588,17 @@ break_eval() {
               return 1
             }
             want='sets height directly'
+            ;;
+          layershell-on-floating)
+            # The clause that shipped on the OSD window: it parses, qmllint accepts it, and at runtime it
+            # aborts the config cascade so every object declared after it silently stops existing. Planted
+            # on the FloatingWindow only, because the same clause on the bar's PanelWindow is legal.
+            sed -i 's#^        implicitHeight: 96$#        implicitHeight: 96\n        WlrLayershell.namespace: "probe"#' "$fake/quickshell/shell.qml"
+            grep -qF 'WlrLayershell.namespace: "probe"' "$fake/quickshell/shell.qml" || {
+              printf 'the fixture did not plant a WlrLayershell clause on the FloatingWindow\n'
+              return 1
+            }
+            want='carries a WlrLayershell attachment'
             ;;
         esac
         out="$(check_window_geometry_impl "$fake" 2>&1)"
