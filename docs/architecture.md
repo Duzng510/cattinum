@@ -110,7 +110,7 @@ Ownership, in the only directions the later rows may use:
 | `services/CoreClient.qml` | the socket and the last reply | `hello`, `snapshot` | send a name the protocol doc has not agreed to |
 | `state/Ui.qml` | that a card was asked for | — | read a device |
 
-The OSD is device-driven, not key-driven (ADR 0003): the card appears because a value changed, so a change made by a slider app or a hardware key flashes it just the same, and a missing tool or an unchanged value flashes nothing. The two halves of that rule are graded in `OSD sources` — the sources watched, and the baseline guard ordered before the single `Ui.showOsd(` call site.
+The OSD is device-driven, not key-driven (ADR 0003): the card appears because a value changed, so a change made by a slider app or a hardware key flashes it just the same, and a missing tool or an unchanged value flashes nothing. The two halves of that rule are graded in `OSD sources` — the sources watched, and the baseline guard ordered before the `Ui.showOsd(` call site in `Osd.qml`. Counting that call site is not one of them: it belongs to `UI state`, the row that owns `state/Ui.qml`.
 
 Bar's CPU/RAM cells print `—`. The snapshot answers today carry no telemetry (`docs/ipc-protocol.md`), and a field is added in the PR that produces it, so T016 lands the sampler and the reader together.
 
@@ -129,6 +129,20 @@ How the QML is judged, and where that judge is blind, is in `docs/isolation-and-
 The row reads the frame names out of the document, out of `core/src/protocol.rs` and out of this file, requires the three sets to be equal, then sends the frames it assembled to the built daemon and checks each answer field by field — which is how a promise in the table that the code never keeps becomes a red row instead of a live bug.
 
 What it cannot prove is stated in the file rather than assumed: whether a running session actually recovers through the third rule is a `--live` observation, because QML cannot be executed here (QuickShell's plugins are static linktargets, so no runner can import `Quickshell.Io`). The gate proves the write accessor exists, that the reconnect is event-driven, and that the frames on the wire are the documented ones.
+
+## The state singleton (T010)
+
+`state/Ui.qml` is the record that a card was asked for, and the `UI state` row owns it. It is deliberately the smallest object in the shell, and the row is what keeps it that way:
+
+| Rule | Shape in the file | What the alternative would cost |
+| --- | --- | --- |
+| one asker | exactly one `Ui.showOsd(` call site across the hand-written QML, and it is in `osd/Osd.qml` | a second caller means a second widget decides flash policy, and the record stops being one record |
+| no dead state | every declared property is read outside the file and every declared function is called from a widget | a value only its own writer believes in is a contract with no counterparty; `osdRequestId` was deleted for exactly this reason |
+| no writer but the singleton | an assignment from a widget (`Ui.osdKind = …`) is not a read | a widget that writes the state directly owns it twice, and the ordering `showOsd` exists to guarantee disappears |
+| no device | no `Quickshell`, `Pipewire`, `FileView`, `Hyprland`, `Socket`, `Process` or `Timer` in the file | a bar that dims on `osdShown` would then depend on a device read it never asked for |
+| resolvable | `pragma Singleton` plus `singleton Ui 0.0 Ui.qml` in `state/qmldir` | an unregistered singleton is an unresolved name at session start, which is a black screen and not a lint error |
+
+The row is grep-and-count over repo files, so it needs no host tool and runs on CI — unlike the `OSD sources` row it sits beside in the same group, whose `qmllint` half is host-only.
 
 ## Module ownership (§2)
 

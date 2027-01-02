@@ -1600,9 +1600,8 @@ check_osd_sources_impl() {
       || problems+=("the baseline guard does not precede the card call site in Osd.qml")
   fi
 
-  # One place asks for a card. More than one means a second widget started deciding flash policy.
-  dup="$(grep -rho 'Ui\.showOsd(' "${hw[@]}" 2>/dev/null | wc -l)"
-  [ "$dup" -eq 1 ] || problems+=("$dup Ui.showOsd call sites, expected exactly 1")
+  # One place asks for a card, and counting that place is the business of the row that owns the state
+  # singleton (`UI state`, T010) rather than of the widget sources graded here.
 
   # The shell spawns nothing: the helpers that need a missing binary are Hyprland binds and stay silent
   # there (§6), so a Process here would be a key route through the shell plus a subprocess per event.
@@ -1623,7 +1622,7 @@ check_osd_sources_impl() {
     printf '%s\n' "${problems[@]}"
     return 1
   fi
-  printf 'osd sources: %d QML files clean under qmllint, Pipewire sink+source and both backlight attributes watched, baseline guard before the single Ui.showOsd call site, no shell subprocess, no repeating timer, no inline colour\n' "${#files[@]}"
+  printf 'osd sources: %d QML files clean under qmllint, Pipewire sink+source and both backlight attributes watched, baseline guard before the card call site in Osd.qml, no shell subprocess, no repeating timer, no inline colour\n' "${#files[@]}"
   return 0
 }
 
@@ -2094,6 +2093,123 @@ check_ipc_client() {
   check_ipc_client_impl .
 }
 
+# ---- T010: the state singleton, counted from the widgets that consume it ----
+
+UI_STATE_QML="quickshell/state/Ui.qml"
+UI_STATE_DIR="quickshell/state"
+
+# The names the singleton publishes. QML puts the type between the keyword and the name, and `readonly`
+# in front of the keyword, so the name is the token after the type either way.
+ui_state_props() {
+  awk '$1 == "property" || ($1 == "readonly" && $2 == "property") {
+    name = ($1 == "readonly") ? $4 : $3
+    sub(/:.*/, "", name)
+    if (name != "") print name
+  }' "$1" | sort -u
+}
+
+ui_state_fns() {
+  awk '$1 == "function" { sub(/\(.*/, "", $2); print $2 }' "$1" | sort -u
+}
+
+# Uses of `Ui.<name>` in the given files, line by line. An assignment is not a read: a widget that
+# writes the singleton's state directly is a second owner of that state, not a consumer of it. `==` is
+# a comparison, so it stays a read, which is why the operator has to be followed by a non-`=`.
+ui_state_reads() {
+  local name="$1"
+  shift
+  grep -rn "Ui\.$name\b" "$@" 2>/dev/null \
+    | grep -vE "Ui\.$name\b[[:space:]]*[-+*/%!&|^]?=[^=]" | wc -l | tr -d ' '
+}
+
+ui_state_writes() {
+  local name="$1"
+  shift
+  grep -rn "Ui\.$name\b" "$@" 2>/dev/null \
+    | grep -cE "Ui\.$name\b[[:space:]]*[-+*/%!&|^]?=[^=]" | tr -d ' '
+}
+
+check_ui_state_impl() {
+  local root="${1:-.}"
+  local ui="$root/$UI_STATE_QML"
+  local problems=()
+
+  [ -f "$ui" ] || { printf 'quickshell/state/Ui.qml is missing while T010 is open\n'; return 1; }
+
+  local outside=() f
+  while IFS= read -r f; do
+    [ "$f" = "$ui" ] || outside+=("$f")
+  done < <(qml_handwritten "$root")
+  [ ${#outside[@]} -gt 0 ] || { printf 'no QML outside the state singleton under %s\n' "$root"; return 1; }
+
+  # The one caller has to resolve `Ui`, and a singleton that is not registered is an unresolved import
+  # at session start rather than a lint error, so the registration is part of what this row measures.
+  grep -qE '^[[:space:]]*pragma Singleton' "$ui" \
+    || problems+=("$UI_STATE_QML has no 'pragma Singleton', so every reader would get its own copy")
+  local qmldir="$root/$UI_STATE_DIR/qmldir"
+  [ -f "$qmldir" ] || problems+=("$UI_STATE_DIR/qmldir is missing")
+  grep -qE '^singleton[[:space:]]+Ui\b' "$qmldir" 2>/dev/null \
+    || problems+=("$UI_STATE_DIR/qmldir does not register Ui as a singleton")
+
+  # §244: exactly one place asks for a card. A second caller means another widget started deciding flash
+  # policy, and the singleton is no longer the only record of what was asked for.
+  local caller caller_file
+  caller="$(grep -rn 'Ui\.showOsd(' "${outside[@]}" 2>/dev/null || true)"
+  local ncaller
+  ncaller="$(printf '%s\n' "$caller" | grep -c 'Ui\.showOsd(' | tr -d ' ')"
+  [ "$ncaller" -eq 1 ] || problems+=("$ncaller Ui.showOsd call sites, expected exactly 1")
+  caller_file="$(printf '%s\n' "$caller" | head -1 | cut -d: -f1 | sed "s|$root/||")"
+
+  # Dead state: a property nothing outside the file reads is a value only its own writer believes in,
+  # and a function nobody calls is the same thing with an argument list.
+  local props fns nprop dead prop fn nfn unused w
+  props="$(ui_state_props "$ui")"
+  fns="$(ui_state_fns "$ui")"
+  [ -n "$props" ] || problems+=("no declared properties found in $UI_STATE_QML, so the dead-state check grades nothing")
+  [ -n "$fns" ] || problems+=("no declared functions found in $UI_STATE_QML, so the dead-state check grades nothing")
+  dead=""
+  for prop in $props; do
+    nprop="$(ui_state_reads "$prop" "${outside[@]}")"
+    if [ "$nprop" -eq 0 ]; then
+      w="$(ui_state_writes "$prop" "${outside[@]}")"
+      if [ "$w" -gt 0 ]; then
+        problems+=("Ui.$prop is written by a widget but never read outside $UI_STATE_QML")
+      else
+        dead="$dead $prop"
+      fi
+    fi
+  done
+  [ -z "$dead" ] || problems+=("$(printf '%s' "$dead" | wc -w | tr -d ' ') declared property/properties read nowhere outside $UI_STATE_QML:$(printf '%s' "$dead")")
+  unused=""
+  for fn in $fns; do
+    [ "$(grep -rh "Ui\.$fn(" "${outside[@]}" 2>/dev/null | wc -l | tr -d ' ')" -gt 0 ] || unused="$unused $fn"
+  done
+  [ -z "$unused" ] || problems+=("$(printf '%s' "$unused" | wc -w | tr -d ' ') function(s) of the singleton called from no widget:$(printf '%s' "$unused")")
+
+  # The architecture gives this file "that a card was asked for" and takes away the device: a widget that
+  # is not the OSD has to be able to dim or reflow off these properties without the singleton itself
+  # reaching Pipewire, sysfs, a socket or a subprocess. Comments are stripped first — this file explains
+  # the rule in prose, and a word in a comment is not a read.
+  local reach="" token code
+  code="$(sed 's://.*::' "$ui")"
+  for token in 'import Quickshell' 'Quickshell\.' 'Pipewire' 'FileView' 'Hyprland' 'Socket' 'Process' 'Timer' 'Qt\.openUrlExternally'; do
+    printf '%s\n' "$code" | grep -qE "$token" && reach="$reach $token"
+  done
+  [ -z "$reach" ] || problems+=("the state singleton reaches the shell or a device:$(printf '%s' "$reach")")
+
+  if [ ${#problems[@]} -gt 0 ]; then
+    printf '%s\n' "${problems[@]}"
+    return 1
+  fi
+  printf 'ui state: 1 Ui.showOsd caller in %s, %d properties and %d functions all used outside the file, singleton Ui registered, no device read and no Timer/Process/Socket in %s\n' \
+    "$caller_file" "$(printf '%s\n' "$props" | grep -c .)" "$(printf '%s\n' "$fns" | grep -c .)" "$UI_STATE_QML"
+  return 0
+}
+
+check_ui_state() {
+  check_ui_state_impl .
+}
+
 # ---- spec table ----
 
 SPEC_GROUP=()
@@ -2137,6 +2253,7 @@ add_spec "Core IPC + lifecycle" "telemetry" "T016" check_unimplemented
 
 add_spec "OSD sources" "OSD sources" "T008" check_osd_sources
 add_spec "OSD sources" "launcher handoff" "T007" check_launcher_handoff
+add_spec "OSD sources" "UI state" "T010" check_ui_state
 
 add_spec "QML parameters + view clauses" "QML parameters" "T008" check_qml_parameters
 add_spec "QML parameters + view clauses" "view clauses" "T008" check_view_clauses
@@ -2161,6 +2278,7 @@ break_supported() {
     hyprland-verify-config|"terminal trio"|fonts-vietnamese) return 0 ;;
     "daemon lifecycle"|"launcher handoff"|"IPC client") return 0 ;;
     "OSD sources"|"QML parameters"|"view clauses") return 0 ;;
+    "UI state") return 0 ;;
   esac
   return 1
 }
@@ -2402,6 +2520,96 @@ break_eval() {
         out="$(check_osd_sources_impl "$fake" 2>&1)"
         rc=$?
         if [ "$rc" -eq 0 ]; then
+          missed="$missed $fault"
+        else
+          printf '%s -> %s\n' "$fault" "$(printf '%s' "$out" | head -1)"
+        fi
+      done
+      if [ -n "$missed" ]; then
+        printf 'the row stayed green with%s planted\n' "$missed"
+        return 0
+      fi
+      return 1
+      ;;
+    "UI state")
+      local fake="$OUT/break/ui-root" missed="" fault rc out ui qmldir want
+      # A plant that sed silently skips reads as a green row for the wrong reason, so each one is proven
+      # by matching the text it was supposed to write.
+      landed() {
+        grep -qF "$1" "$2" || {
+          printf 'the fixture did not plant %s\n' "$fault"
+          return 1
+        }
+      }
+      # Every plant edits the state singleton or one of its consumers, so a fresh copy per fault is the
+      # restore. The row is grep-and-count only, so these need no qmllint and no daemon.
+      for fault in second-caller dead-property write-only device-import owns-timer not-singleton unregistered; do
+        rm -rf -- "$fake"
+        mkdir -p "$fake"
+        cp -r quickshell "$fake/quickshell"
+        ui="$fake/$UI_STATE_QML"
+        qmldir="$fake/$UI_STATE_DIR/qmldir"
+        case "$fault" in
+          second-caller)
+            # A duplicate of the shipped call site rather than a new file: the row counts calls across the
+            # whole shell, and this is the shape a second widget would actually take.
+            sed -i 's#^        Ui\.showOsd(kind, detail, fraction);$#&\n        Ui.showOsd(kind, detail, fraction);#' "$fake/quickshell/osd/Osd.qml"
+            [ "$(grep -c 'Ui\.showOsd(' "$fake/quickshell/osd/Osd.qml")" = 2 ] || {
+              printf 'the fixture did not add a second caller\n'
+              return 1
+            }
+            want='Ui.showOsd call sites'
+            ;;
+          dead-property)
+            sed -i 's#^    property bool osdShown: false$#&\n    property int osdOrphan: 0#' "$ui"
+            landed 'property int osdOrphan: 0' "$ui" || return 1
+            want='osdOrphan'
+            ;;
+          write-only)
+            # The reader goes and a direct write appears: osdKind stays declared and stays touched from
+            # outside, so only the read/write distinction can catch it.
+            sed -i 's#^                text: Ui\.osdKind$#                text: Palette.text#' "$fake/quickshell/osd/Osd.qml"
+            sed -i 's#^        onTriggered: Ui\.hideOsd()$#        onTriggered: { Ui.osdKind = "orphan"; Ui.hideOsd() }#' "$fake/quickshell/osd/Osd.qml"
+            landed 'text: Palette.text' "$fake/quickshell/osd/Osd.qml" || return 1
+            landed 'Ui.osdKind = "orphan"' "$fake/quickshell/osd/Osd.qml" || return 1
+            grep -qF 'text: Ui.osdKind' "$fake/quickshell/osd/Osd.qml" && {
+              printf 'the fixture left the osdKind reader in place\n'
+              return 1
+            }
+            want='written by a widget but never read'
+            ;;
+          device-import)
+            sed -i 's#^import QtQuick$#&\nimport Quickshell#' "$ui"
+            landed 'import Quickshell' "$ui" || return 1
+            want='reaches the shell or a device'
+            ;;
+          owns-timer)
+            sed -i 's#^    function hideOsd() {$#    Timer { id: hideTick; interval: 1000; repeat: false }\n\n    function hideOsd() {#' "$ui"
+            landed 'Timer { id: hideTick' "$ui" || return 1
+            want='reaches the shell or a device'
+            ;;
+          not-singleton)
+            sed -i '/^pragma Singleton$/d' "$ui"
+            grep -qF 'pragma Singleton' "$ui" && {
+              printf 'the fixture left the singleton pragma in place\n'
+              return 1
+            }
+            want="has no 'pragma Singleton'"
+            ;;
+          unregistered)
+            sed -i 's#^singleton Ui #Ui #' "$qmldir"
+            landed 'Ui 0.0 Ui.qml' "$qmldir" || return 1
+            want='does not register Ui as a singleton'
+            ;;
+        esac
+        out="$(check_ui_state_impl "$fake" 2>&1)"
+        rc=$?
+        if [ "$rc" -eq 0 ]; then
+          missed="$missed $fault"
+        elif ! printf '%s\n' "$out" | grep -qF "$want"; then
+          # A fault that reddens the row for a reason other than its own guard proves nothing about the
+          # guard, so say which one went missing instead of claiming a win.
+          printf '%s -> the guard named %s never fired, only: %s\n' "$fault" "$want" "$(printf '%s' "$out" | head -2 | tr '\n' ';' | sed 's/;$//')"
           missed="$missed $fault"
         else
           printf '%s -> %s\n' "$fault" "$(printf '%s' "$out" | head -1)"
