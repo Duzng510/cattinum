@@ -123,7 +123,7 @@ fn clients_counts_the_live_peers_of_this_round() {
             clients: count,
             mode: Mode::Socket,
             started: Instant::now(),
-            socket: Some("/tmp/x/core.sock"),
+            socket: Some("/run/user/1000/cattinum/core.sock"),
         };
         let snapshot = body_of(r#"{"type":"snapshot"}"#, &status)["snapshot"].clone();
         assert_eq!(snapshot["clients"], Value::from(count as u64));
