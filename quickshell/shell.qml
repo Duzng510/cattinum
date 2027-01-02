@@ -26,8 +26,9 @@ ShellRoot {
     FloatingWindow {
         // The card owns its own hide deadline; this window only follows the state object.
         visible: Ui.osdShown
-        width: 240
-        height: 96
+        // QuickShell 0.3.2 sizes a window from its implicit size and warns on `width`/`height` here.
+        implicitWidth: 240
+        implicitHeight: 96
         color: "transparent"
 
         Osd {

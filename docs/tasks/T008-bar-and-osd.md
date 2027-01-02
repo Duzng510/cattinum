@@ -101,6 +101,8 @@ The plant lands on line 18 of the copy, which is the line the owner's error name
 
 **Boundary that stays.** QuickShell ships `linktarget` only (`/usr/lib/qt6/qml/Quickshell/` has no plugin `.so`), so no runner on this host can load `quickshell/shell.qml` and this class is proven by source scan here plus the owner's live run. Re-running `qs -p quickshell/shell.qml` after this fix is the only true judge of "the config loads"; the gate claims the property rule, not the display.
 
+**The same run named one more thing, smaller.** `@shell.qml[26:5]: Setting `height` is deprecated. Set `implicitHeight` instead.` and its `width` twin: QuickShell 0.3.2 sizes a window from its implicit size, so the OSD's `FloatingWindow` declares `implicitWidth: 240` / `implicitHeight: 96` now. A grep over every window object in the shell finds no other window-level size — the notification window never set one. Reading that log back has the same trap as item 1 above: `log.qslog` holds bytes GNU grep calls binary, so `grep 'Bar.qml'` answers `binary file matches` and prints none of the lines that matched; `-a` is what shows them.
+
 ## Yellow-light choices
 
 - **`CoreClient` keeps the whole snapshot as one `var`.** Copying fields into declared properties would invent a surface the protocol doc has not agreed to; `refresh()` stores the reply and the only reader today is `daemonAlive`.
