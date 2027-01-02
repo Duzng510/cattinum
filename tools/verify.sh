@@ -1388,9 +1388,316 @@ break_clone_crate() {
   printf '%s' "${base#"$ROOT"/}/core"
 }
 
-check_unimplemented() {
-  printf 'step is registered for its owning row but has no check body yet\n'
+# ---- T008: the shell widgets ----
+
+# QuickShell 0.3.2 ships every plugin statically: each qmldir carries `linktarget` and no .so exists on
+# the box, so qmllint works from the installed .qmltypes alone. Three warnings are properties of that
+# tree rather than of the file being linted, and each is pinned by its own message below:
+#   - the window interfaces are exported with `isCreatable: false` although the runtime creates them, so
+#     any PanelWindow/FloatingWindow/PopupWindow declaration is reported as uncreatable;
+#   - a list property whose element type is not exported declaratively (`Hyprland.workspaces`, whose
+#     element type is `UntypedObjectModel`) is reported as an unresolved type;
+#   - qmllint does not read a linted file's own directory qmldir when the file is given by path, so a
+#     singleton definition says its qmldir omits it even though every consumer resolves it.
+# Everything else fails the row. `[missing-property]` in particular is the class no scanner can replace:
+# it is what catches a member renamed on the library side, and it only appears while the type resolves,
+# which is why the row also proves itself red against a planted member name.
+QML_LINT_NOISE='Type (PanelWindow|FloatingWindow|PopupWindow) is not creatable|not declared as singleton in qmldir but using pragma Singleton|This is likely due to a missing dependency entry'
+
+# The public Quickshell.Hyprland module carries an empty `Module {}` in its own typeinfo file: its types
+# live in Quickshell.Hyprland._Ipc and reach QML through the plugin that is statically linked here. With
+# no plugin binary to read, qmllint fails that import and stops resolving every Hyprland member, so the
+# row points the public module name at the typeinfo that actually holds it. Nothing is invented: the
+# bytes come from the installed tree, and a member renamed there stops resolving for the row too.
+qml_hyprland_shim() { # $1 = installed qml dir, $2 = shim dir
+  local src="$1/Quickshell/Hyprland/_Ipc" types
+  types="$(ls "$src"/*.qmltypes 2>/dev/null | head -1)"
+  [ -n "$types" ] || return 1
+  rm -rf -- "$2"
+  mkdir -p "$2/Quickshell/Hyprland" || return 1
+  cp "$types" "$2/Quickshell/Hyprland/module.qmltypes" || return 1
+  printf 'module Quickshell.Hyprland\ntypeinfo module.qmltypes\n' > "$2/Quickshell/Hyprland/qmldir" || return 1
+  return 0
+}
+
+qml_lint_bin() {
+  local c
+  for c in /usr/lib/qt6/bin/qmllint "$(command -v qmllint 2>/dev/null)"; do
+    [ -n "$c" ] && [ -x "$c" ] || continue
+    "$c" --version 2>/dev/null | grep -qE 'qmllint (6|7)\.' || continue
+    printf '%s' "$c"
+    return 0
+  done
   return 1
+}
+
+# The import path is the host's type info plus the shim: a directory import such as `import "state"`
+# resolves relative to the linted file, which is why the same two entries serve the repo and a break
+# copy alike (measured: the four plants bite with no copy-specific `-I`).
+
+qml_lint_file() { # $1 = file; reads QML_LINT_BIN and QML_LINT_INCLUDES
+  local hits
+  # -a: qmllint echoes the offending source line, so a message with a multibyte character in a
+  # comment would otherwise make grep call its own input binary and drop the rest of the output.
+  # An Error: line is kept too: a file the linter cannot read at all is not a clean file.
+  hits="$("$QML_LINT_BIN" "${QML_LINT_INCLUDES[@]}" "$1" 2>&1 \
+    | grep -a -E '^(Warning|Error):' | grep -avE "$QML_LINT_NOISE" || true)"
+  [ -n "$hits" ] || return 0
+  printf '%s\n' "$hits"
+  return 1
+}
+
+qml_handwritten() { # $1 = root; hand-written QML, i.e. everything the theme generator does not own
+  local f
+  while IFS= read -r f; do
+    [ "$f" = "$1/quickshell/theme/Theme.qml" ] || printf '%s\n' "$f"
+  done < <(qml_all_qml "$1")
+}
+
+qml_all_qml() { # $1 = root
+  [ -d "$1/quickshell" ] || return 0
+  find "$1/quickshell" -name '*.qml' -print | sort
+}
+
+# Qt gives every handler an implicit parameter (`data` on a MouseArea, the buffer argument a parser
+# hands its read signal) and every Item an implicit `data` property. Reading the implicit name inside a
+# handler body is the bug: it silently shadows whatever the object two levels up holds, and it reads as
+# nothing at all when the shadow is missing. A declaration line (`data: [...]`) is the default property
+# working as documented and must not be flagged, which is why this walks bodies, not lines.
+QML_PARAM_AWK='
+function strip(s) { gsub(/"[^"]*"/, "S", s); gsub(/\/\/.*/, "", s); return s }
+function implicit(s) {
+  return (s ~ /(^|[^A-Za-z0-9_.])data([^A-Za-z0-9_]|$)/ || s ~ /(^|[^A-Za-z0-9_.])mouse([^A-Za-z0-9_]|$)/)
+}
+FNR == 1 { inbody = 0; depth = 0 }
+{
+  line = strip($0)
+  if (inbody) {
+    opn = gsub(/\{/, "{", line); clos = gsub(/\}/, "}", line)
+    if (implicit(line)) printf "%s:%d: handler body reads an implicit Qt parameter\n", FILENAME, FNR
+    depth += opn - clos
+    if (depth <= 0) inbody = 0
+    next
+  }
+  if (line ~ /^[ \t]*(on[A-Z][A-Za-z0-9_]*[ \t]*:|function[ \t])/) {
+    opn = gsub(/\{/, "{", line); clos = gsub(/\}/, "}", line)
+    if (opn > clos) { depth = opn - clos; inbody = 1; next }
+    if (implicit(line)) printf "%s:%d: handler body reads an implicit Qt parameter\n", FILENAME, FNR
+  }
+}
+'
+
+# A delegate/model/highlight clause attached to an object that is not a view is a config-load abort: the
+# shell refuses to build the component and the session is a black screen. qmllint only sees it while the
+# enclosing type resolves, and the enclosing types here are exactly the ones that do not resolve (the
+# window module is uncreatable to the linter, and a Hyprland list property has no declarative element
+# type), so this owns the check. The stack is built from real braces with strings and comments removed,
+# because a JS object literal inside a function body is not an object declaration.
+QML_CLAUSE_AWK='
+function strip(s) { gsub(/"[^"]*"/, "T", s); gsub(/\/\/.*/, "", s); return s }
+function isview(t) {
+  return (t == "Repeater" || t == "ListView" || t == "GridView" || t == "ColumnView" || t == "PathView" \
+          || t == "TableView" || t == "TreeView" || t == "Instantiator" || t == "Variants")
+}
+BEGIN { top = 0 }
+{
+  line = strip($0)
+  if (match(line, /^[ \t]*(delegate|model|highlight|footer|header)[ \t]*:/)) {
+    owner = ""
+    for (i = top; i >= 1; i--) if (kind[i] == "object") { owner = name[i]; break }
+    clause = line
+    sub(/^[ \t]*/, "", clause)
+    sub(/[ \t]*:.*/, "", clause)
+    if (owner == "") printf "%s:%d: %s clause outside any object\n", FILENAME, FNR, clause
+    else if (!isview(owner)) printf "%s:%d: %s clause on %s, which is not a view\n", FILENAME, FNR, clause, owner
+  }
+  n = length(line)
+  for (i = 1; i <= n; i++) {
+    ch = substr(line, i, 1)
+    if (ch == "{") {
+      j = i - 1
+      while (j >= 1 && substr(line, j, 1) ~ /[ \t]/) j--
+      if (j >= 1 && substr(line, j, 1) == ":") tok = ""
+      else {
+        k = j
+        while (k >= 1 && substr(line, k, 1) ~ /[A-Za-z0-9_.]/) k--
+        tok = substr(line, k + 1, j - k)
+      }
+      top++
+      if (tok ~ /^[A-Z]/) { kind[top] = "object"; name[top] = tok }
+      else { kind[top] = "block"; name[top] = "" }
+    } else if (ch == "}" && top > 0) top--
+  }
+}
+'
+
+qml_view_clauses() { # $@ = files; prints every clause that is not inside a view
+  awk "$QML_CLAUSE_AWK" "$@"
+}
+
+qml_implicit_params() { # $@ = files; prints every handler body reading an implicit parameter
+  awk "$QML_PARAM_AWK" "$@"
+}
+
+check_osd_sources_impl() {
+  local root="${1:-.}" lint types shim f hits problems=() n hex reserved dup primed
+  lint="$(qml_lint_bin)" || { printf 'no Qt6 qmllint on this host\n'; return 2; }
+  types="$(dirname "$(dirname "$(readlink -f "$lint")")")/qml"
+  [ -f "$types/Quickshell/quickshell-core.qmltypes" ] || { printf 'QuickShell installed type info absent\n'; return 2; }
+  shim="$OUT/qml/shim"
+  qml_hyprland_shim "$types" "$shim" || { printf 'QuickShell Hyprland type info absent under %s\n' "$types"; return 2; }
+  QML_LINT_BIN="$lint"
+  QML_LINT_INCLUDES=(-I "$shim" -I "$types")
+
+  local files=()
+  while IFS= read -r f; do files+=("$f"); done < <(qml_all_qml "$root")
+  [ ${#files[@]} -gt 0 ] || { printf 'no QML under %s while T008 is open\n' "$root"; return 1; }
+
+  for f in "${files[@]}"; do
+    if ! hits="$(qml_lint_file "$f")"; then
+      problems+=("$(printf '%s' "$hits" | tr '\n' ' ')")
+    fi
+  done
+
+  local hw=()
+  while IFS= read -r f; do hw+=("$f"); done < <(qml_handwritten "$root")
+  for f in bar/Bar.qml osd/Osd.qml shell.qml; do
+    [ -f "$root/quickshell/$f" ] || problems+=("quickshell/$f is missing")
+  done
+
+  # §6 makes the OSD listen to the device, not the keybind: the two Pipewire defaults are the audio
+  # half and the kernel backlight attributes are the panel half.
+  local osd="$root/quickshell/osd/Osd.qml"
+  if [ -f "$osd" ]; then
+    grep -q 'Pipewire.defaultAudioSink' "$osd" || problems+=("Osd.qml does not watch the default audio sink")
+    grep -q 'Pipewire.defaultAudioSource' "$osd" || problems+=("Osd.qml does not watch the default audio source")
+    grep -q 'FileView' "$osd" || problems+=("Osd.qml reads no file source")
+    grep -q 'actual_brightness' "$osd" || problems+=("Osd.qml does not read the backlight attribute")
+    grep -q 'max_brightness' "$osd" || problems+=("Osd.qml does not read the backlight maximum")
+    grep -q 'CATTINUM_BACKLIGHT' "$osd" || problems+=("Osd.qml does not read the device name the launcher exported")
+    # The first read of a device is a baseline. Deleting the guard turns login into a flash of every
+    # card, so the guard has to be reachable before the one call site that shows a card.
+    primed="$(grep -n 'seen\[kind\] === undefined' "$osd" | head -1 | cut -d: -f1)"
+    n="$(grep -n 'Ui.showOsd(' "$osd" | head -1 | cut -d: -f1)"
+    [ -n "$primed" ] && [ -n "$n" ] && [ "$primed" -lt "$n" ] \
+      || problems+=("the baseline guard does not precede the card call site in Osd.qml")
+  fi
+
+  # One place asks for a card. More than one means a second widget started deciding flash policy.
+  dup="$(grep -rho 'Ui\.showOsd(' "${hw[@]}" 2>/dev/null | wc -l)"
+  [ "$dup" -eq 1 ] || problems+=("$dup Ui.showOsd call sites, expected exactly 1")
+
+  # The shell spawns nothing: the helpers that need a missing binary are Hyprland binds and stay silent
+  # there (§6), so a Process here would be a key route through the shell plus a subprocess per event.
+  n="$(grep -rlE 'Process[[:space:]]*\{' "${hw[@]}" 2>/dev/null | wc -l)"
+  [ "$n" -eq 0 ] || problems+=("the shell spawns a process in $n file(s)")
+  n="$(grep -rlE 'repeat:[[:space:]]*true' "${hw[@]}" 2>/dev/null | wc -l)"
+  [ "$n" -eq 0 ] || problems+=("a repeating timer (periodic wake-up in QML, §5) in $n file(s)")
+
+  # Reserved frame names may not be read or written before the row that produces them. Comments are
+  # stripped first: this row is about code that emits a frame, and the files have to be allowed to say
+  # which names are reserved and why.
+  reserved="$(awk '
+    { line = $0; sub(/\/\/.*/, "", line)
+      if (line ~ /(^|[^A-Za-z0-9_])(subscribe|set_profile)([^A-Za-z0-9_]|$)/) printf "%s:%d ", FILENAME, FNR }
+  ' "${hw[@]}" 2>/dev/null)"
+  [ -z "$reserved" ] || problems+=("Reserved IPC name in code at $reserved")
+
+  # Every request string in the client has to be a name the protocol document answers.
+  local reqs
+  reqs="$(grep -rhoE '"type": *"[a-z_]+"' "$root/quickshell/services/CoreClient.qml" 2>/dev/null \
+    | sed -E 's/.*"([a-z_]+)"$/\1/' | sort -u)"
+  for f in $reqs; do
+    case "$f" in hello|snapshot) ;; *) problems+=("CoreClient sends a request type the protocol doc does not answer: $f") ;; esac
+  done
+  [ -n "$reqs" ] || problems+=("CoreClient.qml sends no request the protocol doc can be checked against")
+
+  # Colours come from the generated palette only. An inline hex is a colour the theme source does not
+  # know about, and the profile switch would leave it behind.
+  hex="$(grep -rnoE '#[0-9a-fA-F]{6}' "${hw[@]}" 2>/dev/null | wc -l)"
+  [ "$hex" -eq 0 ] || problems+=("$hex inline hex colour(s) outside the generated palette")
+
+  if [ ${#problems[@]} -gt 0 ]; then
+    printf '%s\n' "${problems[@]}"
+    return 1
+  fi
+  printf 'osd sources: %d QML files clean under qmllint, Pipewire sink+source and both backlight attributes watched, baseline guard before the single Ui.showOsd call site, no shell subprocess, no repeating timer, no Reserved frame name, no request outside the protocol doc, no inline colour\n' "${#files[@]}"
+  return 0
+}
+
+check_osd_sources() {
+  check_osd_sources_impl .
+}
+
+check_qml_parameters_impl() {
+  local root="${1:-.}" d="$OUT/qml-selftest" hits problems=()
+  mkdir -p "$d" || { printf 'cannot write the QML self-test sandbox\n'; return 1; }
+  printf 'import QtQuick\nItem {\n    data: [Rect {}\n    ]\n}\n' > "$d/declared-data.qml"
+  printf 'import QtQuick\nItem {\n    onClicked: root.apply(data)\n}\n' > "$d/handler-data.qml"
+  printf 'import QtQuick\nMouseArea {\n    onClicked: console.log(mouse.x)\n}\n' > "$d/handler-mouse.qml"
+  printf 'import QtQuick\nItem {\n    function apply(payload) { return payload.length }\n}\n' > "$d/named-param.qml"
+
+  hits="$(qml_implicit_params "$d/declared-data.qml" "$d/named-param.qml")"
+  [ -z "$hits" ] || problems+=("the scanner flagged a data declaration or a named parameter: $hits")
+  hits="$(qml_implicit_params "$d/handler-data.qml")"
+  [ -n "$hits" ] || problems+=("the scanner missed a handler reading implicit data")
+  hits="$(qml_implicit_params "$d/handler-mouse.qml")"
+  [ -n "$hits" ] || problems+=("the scanner missed a handler reading implicit mouse")
+  local hw=()
+  while IFS= read -r f; do hw+=("$f"); done < <(qml_handwritten "$root")
+  [ ${#hw[@]} -gt 0 ] || { printf 'no hand-written QML under %s while T008 is open\n' "$root"; return 1; }
+  hits="$(qml_implicit_params "${hw[@]}")"
+  [ -z "$hits" ] || problems+=("repo QML: $hits")
+
+  if [ ${#problems[@]} -gt 0 ]; then
+    printf '%s\n' "${problems[@]}"
+    return 1
+  fi
+  printf 'qml parameters: %d hand-written QML files scanned, handler bodies only (a data declaration and a named parameter both pass the self-test)\n' "${#hw[@]}"
+  return 0
+}
+
+check_qml_parameters() {
+  check_qml_parameters_impl .
+}
+
+check_view_clauses_impl() {
+  local root="${1:-.}" d="$OUT/qml-selftest" hits problems=() seen
+  mkdir -p "$d" || { printf 'cannot write the QML self-test sandbox\n'; return 1; }
+  printf 'import QtQuick\nItem {\n    width: 10\n    delegate: Text { text: "a" }\n}\n' > "$d/clause-outside-view.qml"
+  printf 'import QtQuick\nRepeater {\n    model: 3\n    delegate: Text { text: "a" }\n}\n' > "$d/repeater-ok.qml"
+  printf 'import QtQuick\nListView {\n    model: 3\n    delegate: Text { text: "a" }\n    highlight: Rectangle {}\n}\n' > "$d/listview-ok.qml"
+  printf 'import QtQuick\nItem {\n    Row {\n        Repeater {\n            model: 3\n            delegate: Text { text: "a" }\n        }\n    }\n}\n' > "$d/nested-ok.qml"
+  # A JS object literal is not an object declaration: the clause below belongs to the Repeater even
+  # though a function body with its own braces sits between them.
+  printf 'import QtQuick\nItem {\n    Repeater {\n        model: root.pick({ "a": 1 })\n        delegate: Text { text: "a" }\n    }\n    function pick(o) { return o.a }\n}\n' > "$d/brace-noise-ok.qml"
+
+  hits="$(qml_view_clauses "$d/clause-outside-view.qml")"
+  [ -n "$hits" ] || problems+=("the scanner missed a delegate clause on a non-view object")
+  for f in repeater-ok listview-ok nested-ok brace-noise-ok; do
+    hits="$(qml_view_clauses "$d/$f.qml")"
+    [ -z "$hits" ] || problems+=("the scanner flagged $f: $hits")
+  done
+  local files=()
+  while IFS= read -r f; do files+=("$f"); done < <(qml_all_qml "$root")
+  [ ${#files[@]} -gt 0 ] || { printf 'no QML under %s while T008 is open\n' "$root"; return 1; }
+  hits="$(qml_view_clauses "${files[@]}")"
+  [ -z "$hits" ] || problems+=("repo QML: $hits")
+  # The clause count is what keeps this from passing by having nothing to say: a scanner over a tree
+  # with no views would be green whether or not it can see a view at all.
+  seen="$(grep -rhoE '^[[:space:]]*(delegate|model|highlight)[[:space:]]*:' "${files[@]}" 2>/dev/null | wc -l)"
+  [ "$seen" -gt 0 ] || problems+=("no delegate/model/highlight clause found in the repo, so the scanner had nothing to grade")
+
+  if [ ${#problems[@]} -gt 0 ]; then
+    printf '%s\n' "${problems[@]}"
+    return 1
+  fi
+  printf 'view clauses: %d QML files scanned, %d delegate/model/highlight clause(s) all inside a view (self-test catches a clause on an Item and passes Repeater, ListView, a nested view and a JS object literal)\n' "${#files[@]}" "$seen"
+  return 0
+}
+
+check_view_clauses() {
+  check_view_clauses_impl .
 }
 
 # ---- spec table ----
@@ -1434,11 +1741,11 @@ add_spec "Core IPC + lifecycle" "daemon lifecycle" "T006" check_daemon_lifecycle
 add_spec "Core IPC + lifecycle" "IPC client" "T009" check_unimplemented
 add_spec "Core IPC + lifecycle" "telemetry" "T016" check_unimplemented
 
-add_spec "OSD sources" "OSD sources" "T008" check_unimplemented
+add_spec "OSD sources" "OSD sources" "T008" check_osd_sources
 add_spec "OSD sources" "launcher handoff" "T007" check_launcher_handoff
 
-add_spec "QML parameters + view clauses" "QML parameters" "T008" check_unimplemented
-add_spec "QML parameters + view clauses" "view clauses" "T008" check_unimplemented
+add_spec "QML parameters + view clauses" "QML parameters" "T008" check_qml_parameters
+add_spec "QML parameters + view clauses" "view clauses" "T008" check_view_clauses
 
 add_spec "Screenshot + pidfile" "screenshot" "T017" check_unimplemented
 
@@ -1459,6 +1766,7 @@ break_supported() {
     "render byte-stable"|generated-in-sync|"theme check") return 0 ;;
     hyprland-verify-config|"terminal trio"|fonts-vietnamese) return 0 ;;
     "daemon lifecycle"|"launcher handoff") return 0 ;;
+    "OSD sources"|"QML parameters"|"view clauses") return 0 ;;
   esac
   return 1
 }
@@ -1657,6 +1965,90 @@ break_eval() {
         return 0
       fi
       return 1
+      ;;
+    "OSD sources")
+      if ! qml_lint_bin >/dev/null 2>&1; then
+        printf 'no Qt6 qmllint on this host: the planted fault cannot be measured\n'
+        return 1
+      fi
+      local fake="$OUT/break/qml-root" missed="" fault rc out
+      for fault in bad-member no-prime hex-colour reserved-frame; do
+        # A fresh copy per fault: these plants edit the shipped widgets, and the row lints the tree it is
+        # given, so the copy is the restore.
+        rm -rf -- "$fake"
+        mkdir -p "$fake"
+        cp -r quickshell "$fake/quickshell"
+        case "$fault" in
+          bad-member)
+            sed -i 's#Ui\.osdShown#Ui.osdVisivle#' "$fake/quickshell/shell.qml"
+            grep -qF 'Ui.osdVisivle' "$fake/quickshell/shell.qml" || {
+              printf 'the fixture did not reach the state property read\n'
+              return 1
+            }
+            ;;
+          no-prime)
+            # The guard becomes a constant false instead of a deleted block: the file still parses, so
+            # the row has to fail on the ordering assertion rather than on a syntax error.
+            sed -i 's#(root.seen\[kind\] === undefined)#(false)#' "$fake/quickshell/osd/Osd.qml"
+            grep -qF 'seen[kind] === undefined' "$fake/quickshell/osd/Osd.qml" && {
+              printf 'the fixture did not reach the baseline guard\n'
+              return 1
+            }
+            ;;
+          hex-colour)
+            # A `%` delimiter: the replacement itself starts with a `#`, which would close an `s#..#`
+            # expression and leave sed reporting a bad option instead of planting the colour.
+            sed -i 's%^        color: Palette.crust$%        color: "#f5e0dc"%' "$fake/quickshell/osd/Osd.qml"
+            grep -qF 'color: "#f5e0dc"' "$fake/quickshell/osd/Osd.qml" || {
+              printf 'the fixture did not plant an inline colour\n'
+              return 1
+            }
+            ;;
+          reserved-frame)
+            sed -i 's#return root.send({ "type": "snapshot" });#root.send({ "type": "subscribe" }); return root.send({ "type": "snapshot" });#' "$fake/quickshell/services/CoreClient.qml"
+            grep -qF '"type": "subscribe"' "$fake/quickshell/services/CoreClient.qml" || {
+              printf 'the fixture did not emit a Reserved frame\n'
+              return 1
+            }
+            ;;
+        esac
+        out="$(check_osd_sources_impl "$fake" 2>&1)"
+        rc=$?
+        if [ "$rc" -eq 0 ]; then
+          missed="$missed $fault"
+        else
+          printf '%s -> %s\n' "$fault" "$(printf '%s' "$out" | head -1)"
+        fi
+      done
+      if [ -n "$missed" ]; then
+        printf 'the row stayed green with%s planted\n' "$missed"
+        return 0
+      fi
+      return 1
+      ;;
+    "QML parameters")
+      local fake="$OUT/break/qml-param-root"
+      rm -rf -- "$fake"
+      mkdir -p "$fake"
+      cp -r quickshell "$fake/quickshell"
+      sed -i 's#        onTriggered: Ui.hideOsd()#        onTriggered: console.log(data.length)#' "$fake/quickshell/osd/Osd.qml"
+      grep -qF 'console.log(data.length)' "$fake/quickshell/osd/Osd.qml" || {
+        printf 'the fixture did not plant a handler reading the implicit parameter\n'
+        return 1
+      }
+      check_qml_parameters_impl "$fake"
+      ;;
+    "view clauses")
+      local fake="$OUT/break/qml-clause-root"
+      rm -rf -- "$fake"
+      mkdir -p "$fake"
+      cp -r quickshell "$fake/quickshell"
+      sed -i 's#^    Repeater {$#    Column {#' "$fake/quickshell/bar/Bar.qml"
+      grep -qF '    Column {' "$fake/quickshell/bar/Bar.qml" || {
+        printf 'the fixture did not move the clauses off a view\n'
+        return 1
+      }
+      check_view_clauses_impl "$fake"
       ;;
     "render byte-stable")
       local a="$OUT/break/render-a" b="$OUT/break/render-b"
