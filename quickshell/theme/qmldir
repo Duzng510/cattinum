@@ -1,0 +1,4 @@
+module cattinum.theme
+
+singleton Palette 0.0 Palette.qml
+Theme 0.0 Theme.qml

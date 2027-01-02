@@ -1,6 +1,6 @@
 # IPC protocol
 
-The NDJSON contract between `cattinum-core` and everything that talks to it. `docs/SPEC.md` §2 fixes the transport (one JSON value per line, socket `$XDG_RUNTIME_DIR/cattinum/core.sock`) and leaves the frames to this file. It is written **before any widget exists** (§6's ordering: isolation → ipc-protocol → widgets), so a consumer is written against a contract instead of a guess, and a producer cannot rename a field to match whatever the client happened to read.
+The NDJSON contract between `cattinum-core` and everything that talks to it. `docs/SPEC.md` §2 fixes the transport (one JSON value per line, socket `$XDG_RUNTIME_DIR/cattinum/core.sock`) and leaves the frames to this file. It was written **before any widget existed** (§6's ordering: isolation → ipc-protocol → widgets), so a consumer is written against a contract instead of a guess, and a producer cannot rename a field to match whatever the client happened to read.
 
 `core/src/protocol.rs` is the schema and this document is its prose. **One frame is defined in one place**: a QML client that invents its own field names is a regression to trial-and-error (§6's note on T009), and so is a daemon that answers a name no widget reads. Names here are grep-visible in both.
 
@@ -8,9 +8,10 @@ The NDJSON contract between `cattinum-core` and everything that talks to it. `do
 
 | Consumer | Row | Reads |
 | --- | --- | --- |
-| `quickshell/bar/Bar.qml` through `quickshell/services/CoreClient.qml` | T008 · T009 | the CPU/RAM telemetry snapshot |
+| `quickshell/bar/Bar.qml` through `quickshell/services/CoreClient.qml` | T008 | the `hello` and `snapshot` replies, and today only `daemonAlive` from them |
+| the same client's CPU/RAM cells | T016 | the telemetry fields, once a snapshot carries them |
 
-Nothing else. §8 lists "the bus currently feeds only a bar" as an open item owned by the owner, and this row does not settle it: the message set below is the plumbing a daemon needs to answer a request, not a feature surface. `subscribe`, `set_profile` and any other name live in *Reserved* until the row that produces them exists, and a row may not emit or read a Reserved name before its own PR.
+Nothing else. §8 lists "the bus currently feeds only a bar" as an open item owned by the owner, and T008, which put that bar on disk, does not settle it: the message set below is the plumbing a daemon needs to answer a request, not a feature surface. `subscribe`, `set_profile` and any other name live in *Reserved* until the row that produces them exists, and a row may not emit or read a Reserved name before its own PR. The `OSD sources` row greps the client's request names against the closed set in *Requests*, so a name cannot enter the code before it enters this file.
 
 ## Transport
 

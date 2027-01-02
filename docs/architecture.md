@@ -2,7 +2,7 @@
 
 Map of the running system: what each process owns, where a fact may be read, and which file is allowed to change what. `docs/SPEC.md` (Vietnamese, the owner's verbatim copy) stays authoritative; the `§` citations below point into it. Decisions are recorded in `docs/adr/`, and the working rules plus gate contract live in `README.md` and `AGENTS.md`.
 
-Status: the theme generator, the Hyprland config tree, the terminal trio and the daemon (`theme render` / `theme check` / `daemon`, both bus modes) are on disk and measured. The QML shell, the scripts and the session entry are specified but not written, so the sections below that describe them are boundaries a later row must not cross, not behaviour you can run today.
+Status: the theme generator, the Hyprland config tree, the terminal trio, the daemon (`theme render` / `theme check` / `daemon`, both bus modes), the session launcher and the first two shell widgets are on disk and measured. Nothing has been *displayed*: no row launches QuickShell, so the QML is judged by type info and static scan only. The control centre, notifications, wallpaper UI and session entry are specified but not written, so the sections below that describe them are boundaries a later row must not cross, not behaviour you can run today.
 
 ## Principles
 
@@ -31,8 +31,9 @@ core/          Cargo.toml · Cargo.lock · src/{lib,main,render,theme}.rs · tes
                planned: src/{sources,telemetry}.rs · tests/{sources,telemetry}.rs
 hypr/          hyprland.lua (hand-written entry) · config/{appearance,animations}.lua · config/profiles/*.lua (generated)
                planned, hand-written: config/{keybinds,variables}.lua (T015)
-quickshell/    theme/Theme.qml (generated)
-               planned: shell.qml · bar/ · controlcenter/ · osd/ · notifications/ · state/ · services/ · wallpaper/
+quickshell/    shell.qml (T008) · bar/Bar.qml · osd/Osd.qml · theme/Theme.qml (generated) ·
+               services/CoreClient.qml · state/Ui.qml · theme/Palette.qml (the last three singletons with a qmldir)
+               planned: controlcenter/ · notifications/ · wallpaper/
 terminal/      ghostty/config · ghostty/profiles/*.conf · starship.toml · fastfetch/cattinum.jsonc (generated)
 theme/         catppuccin-mocha.toml          ← single source of truth for colour
 scripts/       start-session.sh (T007)
@@ -63,7 +64,7 @@ The active profile is a fact on disk, read at config load:
 | --- | --- | --- |
 | `$XDG_STATE_HOME/cattinum/profile` | the generator and `scripts/toggle-profile.sh` (T022) | `hypr/hyprland.lua` (falls back to `beauty` on anything unreadable) |
 | `$XDG_RUNTIME_DIR/cattinum/hypr.sig` | `scripts/start-session.sh` (T007) — the only writer in a session's life | `scripts/toggle-profile.sh`, which **only compares** it and refuses to reload on a mismatch or a missing file |
-| `$XDG_RUNTIME_DIR/cattinum/core.sock` | the daemon (creates on start, removes on shutdown) | the shell's IPC client (T009) |
+| `$XDG_RUNTIME_DIR/cattinum/core.sock` | the daemon (creates on start, removes on shutdown) | `quickshell/services/CoreClient.qml` (T008) — the only client today, and `docs/ipc-protocol.md` is its contract |
 | `$XDG_RUNTIME_DIR/cattinum/core.pid` | `scripts/start-session.sh` (T007) — writes on start, removes on teardown | `scripts/start-session.sh` only, and by argv, not by `kill -0` |
 | `$XDG_STATE_HOME/cattinum/wallpaper-candidates`, `picker` | `scripts/set-wallpaper.sh` (T019/T020) | `Wallpaper.qml`, `WallpaperPicker.qml` |
 
@@ -95,6 +96,25 @@ Shutdown order is fixed by §2: stop accepting → mark sources stopping → joi
 - **Backlight** follows §0 note 3 branch by branch: a preset is validated as a bare device name, candidates rank raw > platform > firmware, several names tied at the best rank leave the variable unset and log them, and no branch of it can abort a launch.
 
 Still **chưa đo** (§8): `-- --config` reaching a real `start-hyprland`. The gate row proves the launcher's own argv against a stub, so the handoff string is a thing to run once, not evidence that it was run.
+
+## Shell widgets (T008)
+
+`quickshell/shell.qml` is the config entry and stays in the repo: no row installs it into `$XDG_CONFIG_HOME`, and the rows that launch it (T018, T021) own the argv. Two widgets hang off it — a `PanelWindow` holding `bar/Bar.qml` and a `FloatingWindow` whose `visible` follows `state/Ui.qml`'s `osdShown` — plus one `Connections { target: Hyprland }` that asks the daemon for a fresh snapshot when the focused workspace changes. `services/CoreClient.qml` and `state/Ui.qml` are singletons carried in early on the owner's ruling that this row ships the minimum bar and OSD need; T009 and T010 extend them, and neither gets to rename what `docs/ipc-protocol.md` fixes.
+
+Ownership, in the only directions the later rows may use:
+
+| Object | Owns | Reads | Must not |
+| --- | --- | --- | --- |
+| `bar/Bar.qml` | layout and strings | `Hyprland.workspaces`, `CoreClient.daemonAlive`, `SystemClock`, `Palette.*` | read a file, spawn a process, invent a snapshot field |
+| `osd/Osd.qml` | the flash decision | `Pipewire.defaultAudioSink`/`defaultAudioSource`, two backlight `FileView`s, `CATTINUM_BACKLIGHT` | call `Ui.showOsd` for a first read or an unchanged value |
+| `services/CoreClient.qml` | the socket and the last reply | `hello`, `snapshot` | send a name the protocol doc has not agreed to |
+| `state/Ui.qml` | that a card was asked for | — | read a device |
+
+The OSD is device-driven, not key-driven (ADR 0003): the card appears because a value changed, so a change made by a slider app or a hardware key flashes it just the same, and a missing tool or an unchanged value flashes nothing. The two halves of that rule are graded in `OSD sources` — the sources watched, and the baseline guard ordered before the single `Ui.showOsd(` call site.
+
+Bar's CPU/RAM cells print `—`. The snapshot answers today carry no telemetry (`docs/ipc-protocol.md`), and a field is added in the PR that produces it, so T016 lands the sampler and the reader together.
+
+How the QML is judged, and where that judge is blind, is in `docs/isolation-and-testing.md`; §7's rule that `qmllint` + `theme check` are the only automatic judges of appearance is unchanged, and looking like the mood board is still **Manual AC**.
 
 ## Module ownership (§2)
 

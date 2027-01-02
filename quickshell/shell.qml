@@ -1,0 +1,47 @@
+import QtQuick
+import Quickshell
+import Quickshell.Hyprland
+import "bar"
+import "osd"
+import "services"
+import "state"
+
+// The config entry. Nothing here is installed into $XDG_CONFIG_HOME: the shell runs this file by
+// path, and the row that launches it (T018, T021) owns that argv.
+ShellRoot {
+    PanelWindow {
+        anchors: ["top", "left", "right"]
+        visible: true
+        focusable: false
+        color: "transparent"
+        exclusiveZone: bar.implicitHeight
+
+        Bar {
+            id: bar
+            anchors.fill: parent
+        }
+    }
+
+    FloatingWindow {
+        // The card owns its own hide deadline; this window only follows the state object.
+        visible: Ui.osdShown
+        width: 240
+        height: 96
+        color: "transparent"
+
+        Osd {
+            anchors.fill: parent
+        }
+    }
+
+    // One refresh per workspace switch, asked for by a compositor event. The alternative §5 forbids
+    // is a timer that re-asks on a schedule; `subscribe` would be the third way and stays Reserved
+    // until the daemon row that emits it lands.
+    Connections {
+        target: Hyprland
+
+        function onFocusedWorkspaceChanged() {
+            CoreClient.refresh();
+        }
+    }
+}
