@@ -1,0 +1,85 @@
+# T008 — The bar and the OSD: two widgets, four sources, one lint that had to be proven
+
+## Delivered
+
+- `quickshell/shell.qml` (47 lines) — the config entry: a `PanelWindow` holding `Bar`, a `FloatingWindow` following `Ui.osdShown`, and the one `Connections { target: Hyprland }` that refreshes the core client. It stays in the repo and is never installed: the row that launches the shell (T018, T021) owns the argv, and `$XDG_CONFIG_HOME` is untouched.
+- `quickshell/bar/Bar.qml` (85) — workspace pills from `Hyprland.workspaces`, the telemetry cells, the daemon-alive string, a `HH:mm` clock on `SystemClock`. No file read, no process spawn.
+- `quickshell/osd/Osd.qml` (176) — the device-driven card: `Pipewire.defaultAudioSink` and `defaultAudioSource`, and the kernel backlight through two `FileView`s (`max_brightness` preloaded, `actual_brightness` with `watchChanges`), with the baseline-then-flash rule from §35.
+- `quickshell/services/CoreClient.qml` (78) + `quickshell/state/Ui.qml` (31) — carried in from T009/T010 on the owner's ruling that this row ships the minimum those two rows need; both are singletons with a `qmldir`, and `docs/ipc-protocol.md` remains the contract they must keep.
+- `quickshell/theme/Palette.qml` + `theme/qmldir` — a singleton wrapping the generated `Theme`, so a delegate reaches a colour without an id from outside its component.
+- `core/src/render.rs` (+6) and `core/tests/render.rs` (+37/−4) — the generator emitted a semantic role that names its own palette entry **twice** into one `QtObject`; `quickshell/theme/Theme.qml` is regenerated with the duplicate gone. Cross-row file edit, bundled here because the lint that found it is this row's machine (the T003-fix-in-PR-#7 precedent).
+- `tools/verify.sh` (+~320) — three rows registered in place of `check_unimplemented`: `OSD sources` (T008), `QML parameters` and `view clauses` (T008), each with a `--break` fixture; plus the shared `qml_lint_bin` / `qml_lint_file` / `qml_all_qml` / `qml_handwritten` / `qml_hyprland_shim` helpers and two awk scanners.
+- `docs/architecture.md`, `docs/isolation-and-testing.md`, `docs/ipc-protocol.md` — the tree, the new read sources, and the consumer table corrected to what Bar actually reads.
+
+## The trap this row is judged on
+
+§263 names T008 as the row where two traps become real: every `delegate`/`model`/`highlight` must sit **inside a view** (a clause on a non-view aborts the whole config load and the session is a black screen — and `qmllint` is silent about it), and brightness must **prime before it flashes**. So:
+
+- **The lint is only a machine if it is pointed at the files.** `OSD sources` greps for members that exist in the installed `.qmltypes`, so the row's whole value is the argv it hands `qmllint`. It was wrong (below, item 1) and still printed PASS.
+- **A clause scanner has to own what the linter cannot see.** Measured on this host: `qmllint` reports `delegate:`/`highlight:` on a type it can resolve, and says only `UnknownThing was not found [import]` when it cannot — which is the case for QuickShell's statically linked window and list types. So `view clauses` walks braces itself, keeps `object` frames only for a capitalised identifier before `{`, treats a `:`-preceded brace as a block (so a JS object literal never becomes an owner), and refuses to report a clean tree with **zero** clauses seen, because a scanner that matches nothing is indistinguishable from a scanner that is broken.
+- **Priming is graded by ordering, not by presence.** The row requires the `seen[kind] === undefined` guard to appear **before** the only `Ui.showOsd(` call site in `Osd.qml`, and requires exactly one such call site — T010's row counts it. A missing device never reaches the card, and an unchanged value never reaches it either.
+- **No periodic wake-up in QML either.** §5's ban is written for shell (`no QML Timer spawning a subprocess`) and the existing `no-polling` row only greps `*.sh`, so the QML half is enforced here: `Process {` is banned outright, `repeat: true` is banned, and the only clock-shaped object in the tree is the library's `SystemClock`. Refresh is one `Connections` handler; `subscribe` stays Reserved.
+- **The contract is checked in both directions.** Every `"type": "…"` the client sends must be a name `docs/ipc-protocol.md` answers today (`hello`, `snapshot`), and no Reserved name (`subscribe`, `set_profile`, …) may appear in code. The scan strips `//` comments first — the files are allowed to *say* which names are reserved and why, and they are what produced the first two "violations".
+- **One colour source stays one.** No `#rrggbb` outside `theme/Theme.qml`: `Palette.*` or nothing.
+
+## Measured while writing
+
+1. **The row linted `qmllint` itself and reported clean.** The call site was `qml_lint_file "$lint" "$shim" "$types" "$f"` while the helper takes `$1 = file` and reads the binary and includes from globals — so `$1` was the ELF path and the QML file was never passed. The symptom was not a green row, it was `grep: (standard input): binary file matches` once per file: the linter was echoing bytes of a binary as if it were source. Both halves had to be fixed, and the second one is the reason `-a` is now on the pipeline: in *print* mode GNU grep treats NUL or invalid multibyte input as binary and emits only the notice, dropping the matched lines that would have followed it. Measured: `printf 'Warning: one\n\x00\nWarning: two\n' | grep Warning` prints **nothing** on stdout, while `grep -a` prints both. A silent-drop lint is a lint that says PASS when it saw a warning.
+2. **A plant that reddens a row for the wrong reason proves nothing.** `no-prime` deleted three lines of the guard, which broke the syntax, and the break run reported `Unexpected token 'if' [syntax]` — the ordering assertion was never reached. The plant now rewrites the condition to a constant false: the file still lints clean, so the failure is the guard check and nothing else.
+3. **A broken `sed` delimiter hid a fourth plant.** `hex-colour` used `s#…#…#` with a replacement beginning `#f5e0dc`, so sed died with `unknown option to 's'` and the case returned on `the fixture did not plant an inline colour`. The landing check caught it, which is what landing checks are for, but the row itself had not been graded for an inline hex. Delimiter is now `%`.
+4. **The duplicate property was a real generator defect, found by lint and fixed with a red test first.** `[semantic] text = "text"` (theme/catppuccin-mocha.toml:50) names the same palette entry it already emits, so `qml()` wrote `readonly property color text` twice and qmllint said `Duplicated property name "text", "text" is already a property [duplicated-name]`. The existing byte-shape test had been asserting the `// <palette name>` suffix on every role line, so it enforced the duplication. `the_qml_output_declares_each_property_once` was written first and failed `left: 42, right: 41` before `render.rs` skipped a role equal to its own palette name; `cargo test --test render` is 20 passed.
+5. **Two QML facts the type info had to teach, not guess.** `QtObject` has **no default property**, so `Socket`/`SplitParser` are held as typed properties (`property Socket bus: Socket { … }`) instead of declared as children; and `focusable` belongs to `PanelWindowInterface` only — on a `FloatingWindow` it is a real defect the lint reports, not a styling choice.
+6. **`pragma ComponentBehavior: Bound` decided the colour plumbing.** With it, an outer `id` is invisible inside a delegate, so `height: root.implicitHeight - …` cannot work there. Threading a `Theme` instance would recreate the same problem one level up; a `Palette` singleton resolves both, and also removed the `[unqualified]` warnings.
+7. **qmllint cannot certify statically linked types, so three messages are pinned as noise and one tree is patched.** `PanelWindow`/`FloatingWindow` are `linktarget`-only (no creatable type), `Quickshell.Hyprland`'s own `qmltypes` is an empty `Module {}`, and the singleton notice fires because qmllint does not read the linted file's own `qmldir` when given a path — the consumers resolve all three fine. `qml_hyprland_shim` copies the real `_Ipc`-side `.qmltypes` into a `-I` directory so Hyprland members *are* checked; the allowlist is exactly those three strings and is commented per item. `/usr/bin/qmllint` is Qt5's (`qmllint 1.0`) and silent on all of this; the row takes `/usr/lib/qt6/bin/qmllint` and accepts a `PATH` one only if `--version` says 6 or 7. Qt6's linter also always exits `0`, so the row parses `Warning:`/`Error:` lines instead of trusting a status.
+8. **Bar's CPU/RAM cells are `—`.** `docs/ipc-protocol.md:63` says a snapshot carries no telemetry yet, and the same document's rule is that a field is added in the PR that produces it. Inventing `snapshot.cpu` here would be exactly the trial-and-error §6 warns about, so the placeholder is the honest state and T016 adds producer and reader together.
+
+## Evidence
+
+`--break "OSD sources"` — four plants, each on a fresh copy of `quickshell/` under `tools/out/break/qml-root/` (the plants edit the shipped widgets, so the copy is the restore):
+
+```
+FAIL | OSD sources | OSD sources | bad-member -> Warning: …/qml-root/quickshell/shell.qml:27:21: Member "osdVisivle" not found on type "Ui" [missing-property] ; no-prime -> the baseline guard does not precede the card call site in Osd.qml ; hex-colour -> 1 inline hex colour(s) outside the generated palette ; reserved-frame -> Reserved IPC name in code at …/qml-root/quickshell/services/CoreClient.qml:37
+GATE: FAIL (1 check(s) failed, 24 pass, 7 skip)   exit 1
+```
+
+`--break "QML parameters"` and `--break "view clauses"` each plant one fault and name it:
+
+```
+FAIL | QML parameters + view clauses | QML parameters | repo QML: …/qml-param-root/quickshell/osd/Osd.qml:174: handler body reads an implicit Qt parameter
+FAIL | QML parameters + view clauses | view clauses | repo QML: …/qml-clause-root/quickshell/bar/Bar.qml:25: model clause on Column, which is not a view ; …/Bar.qml:27: delegate clause on Column, which is not a view
+```
+
+The green run (exit `0`, 25 pass / 7 skip — the same 22/10 as T007 plus these three rows):
+
+```
+PASS | OSD sources | OSD sources | osd sources: 7 QML files clean under qmllint, Pipewire sink+source and both backlight attributes watched, baseline guard before the single Ui.showOsd call site, no shell subprocess, no repeating timer, no Reserved frame name, no request outside the protocol doc, no inline colour
+PASS | QML parameters + view clauses | QML parameters | qml parameters: 6 hand-written QML files scanned, handler bodies only (a data declaration and a named parameter both pass the self-test)
+PASS | QML parameters + view clauses | view clauses | view clauses: 7 QML files scanned, 2 delegate/model/highlight clause(s) all inside a view (self-test catches a clause on an Item and passes Repeater, ListView, a nested view and a JS object literal)
+```
+
+Each row's self-test is fixtures, not assertions about the repo: `QML parameters` writes a `data:` *declaration* (must pass — `data` is a legal default property of `Item`, and a raw regex flags every one), a handler reading `data` and one reading `mouse` (both must be caught), and a handler with a named parameter (must pass). `view clauses` writes one wrong shape (`delegate:` on an `Item`) and four right ones (`Repeater { model; delegate }`, `ListView { model; delegate; highlight }`, a clause inside a nested view, a brace-noise file). The clause count is 2 because `Bar.qml` now writes `delegate: Rectangle {` explicitly — the implicit form builds the same object tree but leaves the scanner nothing to attribute, and the row refuses a vacuous zero.
+
+## Yellow-light choices
+
+- **`CoreClient` keeps the whole snapshot as one `var`.** Copying fields into declared properties would invent a surface the protocol doc has not agreed to; `refresh()` stores the reply and the only reader today is `daemonAlive`.
+- **`Ui.qml` is five properties and two functions.** The full notification/OSD state machine is T010's. The one thing T008 cannot do without it is hand a card request from the OSD, and the owner ruled that the minimum of both rows rides here.
+- **The OSD card hides on a one-shot `Timer`.** A deadline is not a wake-up: `repeat: false`, restarted on each flash. The alternative §5 forbids is a timer that re-reads devices on a schedule.
+- **The launcher's `CATTINUM_BACKLIGHT` is read from the environment, not globbed from `/sys`.** §0 note 3 ranks candidates in the launcher and exports one name; a second resolver in the widget would be a second source of truth, and the row is graded on the widget reading that variable.
+- **`OSD sources` skips rather than fails without the host tools** (SPEC §217: `qmllint` and QuickShell installed type info are host-only optional). The `--break` case says so explicitly — `no Qt6 qmllint on this host: the planted fault cannot be measured` — because a break that cannot plant must not read as a passing proof.
+
+## Open, left open
+
+- Nothing here has ever been displayed. The row measures types, sources, clause placement and ordering in a sandbox; whether the bar looks like the rice it is modelled on is **Manual AC** (§7), and no gate line claims it.
+- T009 gets an `IPC client` row for the request/reply round trip; T015 owns the keybind side of the same OSD; T016 replaces the `—` cells with real telemetry in its own PR.
+- `Notifications.qml` (T011) and `ControlCentre` are untouched by owner ruling.
+- `Ui.osdKind` is written and never read yet — the card labels itself from `osdDetail`.
+
+## For the owner
+
+- Merge, then flip T008 → `DONE`. Nothing outside the repo was written and nothing in the live session was launched: `shell.qml` is linted, never run, and `$XDG_CONFIG_HOME` was not touched.
+- Two rulings are yours to confirm or undo, both recorded above: **bundling the 6-line `render.rs` duplicate-property fix** into a QML row's PR (it is the only file in this diff outside `quickshell/`, `tools/` and `docs/`), and **carrying `CoreClient.qml` + `Ui.qml` into T008** as the minimum the two widgets need, with T009/T010 extending rather than introducing them.
+- Worth knowing when you read `OSD sources`: the row's power is `qmllint`'s member check against the installed type info, and item 1 above is what it looked like when that check was silently aimed at the wrong file. If you want the lint to be a hard `FAIL` instead of a `SKIP` on a host without Qt6 `qmllint`, that is a §217 change and yours to make.
+
+## Rollback
+
+Reverting this PR's squash commit removes: `quickshell/{shell.qml,bar/,osd/,services/,state/,theme/Palette.qml,theme/qmldir}`, the three rows with their helpers, scanners and break cases in `tools/verify.sh`, this doc, and the T008 lines in `docs/architecture.md` / `docs/isolation-and-testing.md` / `docs/ipc-protocol.md`. It also reverts `core/src/render.rs` and the two `render.rs` tests, which puts the duplicate `readonly property color text` back into `quickshell/theme/Theme.qml` (regenerate after checkout, or the `generated-in-sync` row reddens on the restored source). `docs/TASKS.md` returns to `T008 DOING |`, which turns the three new rows into `SKIP (T008 chưa DONE)` and the verdict back to 22 pass / 10 skip; `theme check` and `no-polling` are unaffected, and `OSD sources` never joined `REQUIRED_BINS` — it uses the `bash`/`grep`/`sed`/`awk`/`find`/`sort` set that was already declared. Nothing outside the repo is touched by any of this: every lint run reads only repo files plus `/usr/lib/qt6` type info, and writes only under `tools/out/`.

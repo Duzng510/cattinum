@@ -23,6 +23,9 @@ A new external read source gets a row here before any code reads it.
 | `$XDG_STATE_HOME/cattinum/profile` — file content, inside the state dir the shell itself owns | active profile name read by `hypr/hyprland.lua` | T003 |
 | `/proc/stat`, `/proc/meminfo`, `/proc/<pid>/cmdline` | pidfile trust by argv (T007), baseline footprint and telemetry sampling | T007 / T016 / T023 |
 | `$PATH` — name lookup of `cattinum-core` and `start-hyprland` only, no config or state read from there | session launch | T007 |
+| Installed Qt6/QuickShell type info — `/usr/lib/qt6/bin/qmllint` plus `Quickshell/**/*.qmltypes` and their `qmldir`; the gate copies one Hyprland `_Ipc` `.qmltypes` into a `tools/out/qml/shim/` `-I` directory because `Quickshell.Hyprland`'s own file is an empty `Module {}` | member existence for the QML rows (`OSD sources`) | T008 |
+| Hyprland compositor state through the QuickShell `Hyprland` object — workspace list, focused-workspace change, and a pill's `activate()`; read at most, and only from a shell that is actually running, which no gate row launches | bar workspace pills | T008 |
+| PipeWire node state through the QuickShell `Pipewire` object — `defaultAudioSink`/`defaultAudioSource` volume and mute, properties only, never a write | OSD audio cards | T008 |
 
 Resolving an XDG path never grants reading content outside the repo and `$XDG_STATE_HOME/cattinum/`. Even read-only, never touch the live session's `hypr/`, `ghostty/`, `starship/` or `fastfetch/` configs.
 
@@ -50,6 +53,7 @@ Teardown removes `$XDG_RUNTIME_DIR/cattinum/`. A crashed session leaves a stale 
 - `hyprland --verify-config` runs against the repo's own `hypr/hyprland.lua` with `XDG_STATE_HOME` and `XDG_RUNTIME_DIR` aimed at `tools/out/`: it reads no live Hyprland config, never binds the running instance's socket, and writes nothing outside the sandbox.
 - The terminal trio probes run under `env -i` with a fabricated `$HOME` and all four `$XDG_*` directories under `tools/out/`, and the only files named on their command lines are repo paths: no `STARSHIP_CONFIG`, `FASTFETCH_CONFIG` or user ghostty config is inherited, and the terminal configs of the session in use are never opened. `fastfetch` still reads system facts on its own, which is why it appears in the read-source list above.
 - The Rust rows build inside the repo: `core/target/` for the real crate, a `tools/out/break/` clone for break fixtures. No cargo command in the gate writes outside those two directories.
+- The QML rows run `qmllint` on repo files with `-I` aimed at the installed type info and at `tools/out/qml/`; the binary is never *launched*, so no window is created, no Hyprland or PipeWire object is reached, and `$XDG_CONFIG_HOME` is not consulted. `--break "OSD sources"` edits a copy under `tools/out/break/qml-root/` — the plants change shipped widgets, so the copy is the restore. A host without Qt6 `qmllint` or without QuickShell type info gets `SKIP`, per the closed list below; the matching `--break` case then says `the planted fault cannot be measured` rather than passing.
 
 ## Rollback
 
