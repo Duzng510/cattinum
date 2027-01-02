@@ -22,7 +22,7 @@ cd cattinum
 bash tools/verify.sh
 ```
 
-The repo never writes to a live session. Installation is an explicit owner-run `scripts/bootstrap.sh --apply` (later task).
+The repo never writes to a live session. Installation is an explicit owner-run `bash scripts/bootstrap.sh --apply` — see Configuration · Desktop shell install below.
 
 ## Configuration
 
@@ -32,6 +32,7 @@ The repo never writes to a live session. Installation is an explicit owner-run `
 - Terminal: `terminal/ghostty/config`, `terminal/ghostty/profiles/{beauty,eco}.conf`, `terminal/starship.toml` and `terminal/fastfetch/cattinum.jsonc` are generated from the same source, including the 16-slot ANSI ramp under `[terminal.ansi]`. They stay repo-side: no file here is linked into `$XDG_CONFIG_HOME` yet, and launching ghostty with a profile layer is `scripts/terminal.sh` (T014).
 - Desktop bus: `cargo run --manifest-path core/Cargo.toml -- daemon --stdout` speaks NDJSON on the pipes, `... -- daemon` serves `$XDG_RUNTIME_DIR/cattinum/core.sock`. `SIGTERM` and `SIGINT` take one shutdown path that unlinks the socket; a stale one from a killed daemon is taken over by the next start. Frames and refusals: `docs/ipc-protocol.md`.
 - Session: `bash scripts/start-session.sh` starts the daemon, owns `$XDG_RUNTIME_DIR/cattinum/` (`hypr.sig`, `core.pid`), and hands off to `start-hyprland -- --config <repo>/hypr/hyprland.lua`; `... --stamp` is the branch `hypr/hyprland.lua` calls from inside the session. The pass-through itself is still **chưa đo** (`docs/SPEC.md` §8), so nothing here is wired into a live session yet.
+- Desktop shell install: `bash scripts/bootstrap.sh` prints the plan and changes nothing (`--status` reads the plan, the disk and the manifest); `bash scripts/bootstrap.sh --apply` and `bash scripts/rollback.sh` are **owner-run only**. Apply preflights every destination first and labels each `CREATE`, `OK` or `CONFLICT` — one conflict refuses the whole batch, with no link made, no backup taken and no manifest written, and a missing `core/target/release/cattinum-core` exits `3`. Each pair installed by this repo is recorded as one `state`, `source`, `destination` row in `$XDG_STATE_HOME/cattinum/bootstrap-manifest.tsv`; `rollback.sh` unlinks exactly those, only while the target still resolves inside the repo, and is not `git checkout main -- paths`. Until the owner applies it, `hypr/` is a repo directory and the session in use keeps its own `$XDG_CONFIG_HOME/hypr`.
 - Docs: `docs/SPEC.md` (Vietnamese, authoritative, verbatim), `docs/HOUSE_RULES.md` (vibe v1.12, verbatim), `docs/TASKS.md` (registry), `docs/architecture.md` (process model, generated targets, install location), `docs/keybinds.md` (Vietnamese keybinding reference), `docs/ipc-protocol.md` (the bus contract), `docs/adr/` (decision records).
 
 ## Check command

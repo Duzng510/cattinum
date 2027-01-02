@@ -135,9 +135,12 @@ find_empty_dirs() {
 # `cat`, `mv` and `rmdir` are here because the launcher row executes scripts/start-session.sh, whose
 # atomic write is `mktemp` + `mv`, whose pidfile trust reads `cat` and whose teardown ends in `rmdir`:
 # a host without one of them must read `required binary missing`, not a step failing for a reason that
-# points somewhere else. Other coreutils the gate calls (`cp cut env head mkdir rm tail tr`) stay
-# undeclared — this list names what absence is reported for, it is not a command inventory.
-REQUIRED_BINS=(bash git cargo mktemp chmod grep sed awk find sort wc printf stat sleep timeout cat mv rmdir)
+# points somewhere else. The bootstrap row adds four more because the install path is entirely made of
+# them: `ln` creates the link, `readlink` and `realpath` decide whether a destination is this repo's, and
+# `sha256sum` is how the row proves the manifest is byte-stable across two applies. Other coreutils the
+# gate calls (`cp cut env head mkdir rm tail tr`) stay undeclared — this list names what absence is
+# reported for, it is not a command inventory.
+REQUIRED_BINS=(bash git cargo mktemp chmod grep sed awk find sort wc printf stat sleep timeout cat mv rmdir ln readlink realpath sha256sum)
 
 check_tooling_audit() {
   local missing=() b
@@ -2777,6 +2780,457 @@ check_notification_claim() {
   check_notification_claim_impl .
 }
 
+# ---- Bootstrap + session entry ----
+
+# The install table in §7 and the plan that implements it live in two files, so the row reads the table
+# and requires scripts/bootstrap.sh to agree with it: a destination settled on either side alone reddens
+# here. Every measurement runs in a fabricated $HOME under tools/out/ — the row never links into the real
+# config tree, and neither script ever sees the owner's HOME (§7 makes both owner-only).
+BOOT_DOC="docs/architecture.md"
+BOOT_BIN_REL="core/target/release/cattinum-core"
+BOOT_SB="$OUT/bootstrap"
+
+boot_tree() { # $1 = directory -> one hash over every path, type and link text below it
+  find "$1" -printf '%y %P %l\n' 2>/dev/null | LC_ALL=C sort | sha256sum | cut -d' ' -f1
+}
+
+boot_home() { # $1 = case name -> a fresh fabricated $HOME, printed
+  local h="$BOOT_SB/$1"
+  rm -rf -- "$h"
+  mkdir -p "$h/.config" "$h/.local/state"
+  printf '%s' "$h"
+}
+
+BOOT_EXTRA=()
+
+boot_run() { # $1 = repo, $2 = home, $3 = script, $4.. = flags; the stub dir leads PATH, no XDG_* leaks in
+  local repo="$1" home="$2" script="$3"
+  shift 3
+  env -i PATH="$BOOT_SB/bin:$PATH" HOME="$home" ${BOOT_EXTRA[@]+"${BOOT_EXTRA[@]}"} \
+    timeout 30 bash "$repo/$script" "$@"
+}
+
+boot_first() { # $1 = text -> its first line, so a failure names what the script actually answered
+  printf '%s\n' "$1" | head -1
+}
+
+boot_code() { # $1 = script -> the body with blank lines and full-line comments gone
+  grep -vE '^[[:space:]]*(#|$)' "$1"
+}
+
+boot_rows() { # $1 = bootstrap output -> "state<TAB>source<TAB>destination" per destination it planned
+  awk '$3 == "->" { printf "%s\t%s\t%s\n", $1, $2, $4 }' <<<"$1"
+}
+
+boot_source_of() { # $1 = bootstrap output, $2 = source cell -> the path the plan resolved that row to
+  awk -v want="$2" '
+    $3 == "->" { printing = ($2 == want); next }
+    printing && $1 == "source:" { print $2; exit }
+  ' <<<"$1"
+}
+
+# Only a settled, symlinked row can enter the plan, and that is the shape the table shows: an XDG
+# destination plus a yes in the decision column. "stay in the repo" and the undecided row are excluded
+# by that shape, so a destination the owner settles becomes a plan row or this row says so.
+boot_doc_pairs() { # $1 = architecture.md -> "repo source<TAB>destination variable form" per settled link
+  awk -F'|' '
+    { for (i = 1; i <= NF; i++) { gsub(/^[[:space:]]+|[[:space:]]+$/, "", $i); gsub(/`/, "", $i) } }
+    $3 ~ /^\$XDG_/ && $4 ~ /^yes/ { sub(/\/$/, "", $2); printf "%s\t%s\n", $2, $3 }
+  ' "$1"
+}
+
+boot_dest_of() { # $1 = destination from the table, $2 = fabricated $HOME -> the path it resolves to
+  case "$1" in
+    '$XDG_CONFIG_HOME/'*) printf '%s/.config/%s' "$2" "${1#'$XDG_CONFIG_HOME/'}" ;;
+    '$XDG_STATE_HOME/'*) printf '%s/.local/state/%s' "$2" "${1#'$XDG_STATE_HOME/'}" ;;
+    *) return 1 ;;
+  esac
+}
+
+boot_hash() { # $1 = file -> its sha256, empty when the file is absent so a missing manifest reads once
+  [ -f "$1" ] || return 0
+  sha256sum <"$1" | cut -d' ' -f1
+}
+
+boot_manifest_of() { printf '%s/.local/state/cattinum/bootstrap-manifest.tsv' "$1"; }
+
+boot_linked() { # $1 = manifest, $2 = destination -> the state recorded for that pair, empty when unrecorded
+  [ -f "$1" ] || return 0
+  awk -F'\t' -v d="$2" 'NF == 3 && $3 == d { print $1 }' "$1"
+}
+
+check_bootstrap_impl() {
+  local root="${1:-.}"
+  local repo doc problems=() stub h out rc rows manifest state src dest rel var i n code
+  local stage ch nb noh rh hash_before hash_after man_hash tree_hypr tree_docs
+  local -a b_rel=() b_var=()
+
+  repo="$(cd -- "$root" 2>/dev/null && pwd)" \
+    || {
+      printf 'the bootstrap row has no tree to run in\n'
+      return 1
+    }
+  doc="$repo/$BOOT_DOC"
+  [ -f "$doc" ] || {
+    printf 'the install table in %s cannot be read, so the plan has nothing to be checked against\n' "$BOOT_DOC"
+    return 1
+  }
+  for stub in scripts/bootstrap.sh scripts/rollback.sh; do
+    [ -f "$repo/$stub" ] || problems+=("$stub is missing while T012 is open")
+  done
+  if [ ${#problems[@]} -gt 0 ]; then
+    printf '%s\n' "${problems[@]}"
+    return 1
+  fi
+
+  # The static half: three commands the install path may never reach for, whatever the sandbox says.
+  for stub in scripts/bootstrap.sh scripts/rollback.sh; do
+    code="$(boot_code "$repo/$stub")"
+    printf '%s\n' "$code" | grep -qE '(^|[^[:alnum:]_])sudo([^[:alnum:]_]|$)' \
+      && problems+=("$stub reaches for sudo, which §7 keeps out of the install path")
+    printf '%s\n' "$code" | grep -qE '(^|[^[:alnum:]_])git([^[:alnum:]_]|$)' \
+      && problems+=("$stub shells out to git, so the undo would rewrite the repo rather than the links")
+    printf '%s\n' "$code" | grep -qE '\brm[[:space:]]+(-[[:alnum:]]+[[:space:]]+)*-[[:alnum:]]*r[[:alnum:]]*' \
+      && problems+=("$stub removes a whole tree, and §7 lets it unlink only what it linked")
+  done
+  boot_code "$repo/scripts/rollback.sh" | grep -qF 'checkout' \
+    && problems+=('scripts/rollback.sh undoes with checkout, which leaves files it never tracked on disk')
+  if [ ${#problems[@]} -gt 0 ]; then
+    printf '%s\n' "${problems[@]}"
+    return 1
+  fi
+
+  rm -rf -- "$BOOT_SB"
+  mkdir -p "$BOOT_SB/bin" || {
+    printf 'cannot write the bootstrap sandbox\n'
+    return 1
+  }
+  : >"$BOOT_SB/calls.log"
+  for stub in sudo git; do
+    {
+      printf '#!/usr/bin/env bash\n'
+      printf 'printf "%%s\\t%%s\\n" "%s" "$*" >>"%s"\n' "$stub" "$BOOT_SB/calls.log"
+      printf 'exit 0\n'
+    } >"$BOOT_SB/bin/$stub"
+    chmod +x "$BOOT_SB/bin/$stub"
+  done
+  tree_hypr="$(boot_tree "$repo/hypr")"
+  tree_docs="$(boot_tree "$repo/docs")"
+
+  # The scripts run against a staged tree, not the checkout: §7's artifact rule is only about a binary
+  # existing at that path, and the row must not put a fake `cattinum-core` into the real `core/target/`
+  # (scripts/start-session.sh would find it) nor build one, which SPEC §7 keeps behind a named yes. `cmp`
+  # below is what makes the stage honest — the bytes this row executes are the tracked bytes.
+  stage="$BOOT_SB/stage"
+  mkdir -p "$stage/scripts" "$stage/hypr" "$stage/core/target/release" || {
+    printf 'cannot stage the tree the install runs against\n'
+    return 1
+  }
+  cp "$repo/scripts/bootstrap.sh" "$repo/scripts/rollback.sh" "$stage/scripts/" || {
+    printf 'cannot stage the install scripts\n'
+    return 1
+  }
+  cp -R "$repo/hypr/." "$stage/hypr/" || {
+    printf 'cannot stage the hypr source the plan links\n'
+    return 1
+  }
+  printf '#!/bin/sh\nexit 0\n' >"$stage/core/target/release/cattinum-core"
+  chmod +x "$stage/core/target/release/cattinum-core"
+  for stub in scripts/bootstrap.sh scripts/rollback.sh; do
+    cmp -s "$repo/$stub" "$stage/$stub" \
+      || problems+=("the staged $stub is not the tracked file, so the row would measure a fixture")
+  done
+  if [ ${#problems[@]} -gt 0 ]; then
+    printf '%s\n' "${problems[@]}"
+    return 1
+  fi
+
+  # ---- the dry run, and the plan against the table ----
+  h="$(boot_home dryrun)"
+  hash_before="$(boot_tree "$h")"
+  out="$(boot_run "$stage" "$h" scripts/bootstrap.sh 2>&1)"
+  rc=$?
+  hash_after="$(boot_tree "$h")"
+  [ "$rc" -eq 0 ] || problems+=("the dry run on an empty home exits $rc: $(boot_first "$out")")
+  [ "$hash_before" = "$hash_after" ] \
+    || problems+=('the dry run changed the fabricated $HOME, so it is not the writes=no mode it announces')
+  printf '%s\n' "$out" | grep -qF 'writes=no' || problems+=('the dry run does not announce that it writes nothing')
+  printf '%s\n' "$out" | grep -qF 'manifest: absent' \
+    || problems+=('the dry run does not report which manifest it would have written')
+  [ ! -e "$(boot_manifest_of "$h")" ] || problems+=('the dry run left a manifest behind')
+
+  while IFS=$'\t' read -r rel var; do
+    [ -n "$rel" ] || continue
+    b_rel+=("$rel")
+    b_var+=("$var")
+  done <<<"$(boot_doc_pairs "$doc")"
+  if [ ${#b_rel[@]} -eq 0 ]; then
+    printf '%s settles no destination shaped as an XDG path with a yes decision, so the plan has nothing to be checked against\n' "$BOOT_DOC"
+    return 1
+  fi
+  rows="$(boot_rows "$out")"
+  for i in "${!b_rel[@]}"; do
+    rel="${b_rel[$i]}"
+    if ! dest="$(boot_dest_of "${b_var[$i]}" "$h")"; then
+      problems+=("the table settles ${b_var[$i]}, which this row cannot resolve inside a fabricated \$HOME")
+      continue
+    fi
+    state="$(printf '%s\n' "$rows" | awk -F'\t' -v s="$rel" '$2 == s { print $1; exit }')"
+    [ "$state" = "CREATE" ] \
+      || problems+=("the table settles a link from $rel but the plan carries no CREATE row for that source (it reads '${state:-none}')")
+    src="$(boot_source_of "$out" "$rel")"
+    [ -n "$src" ] && [ "$(realpath -- "$src" 2>/dev/null)" = "$(realpath -- "$stage/$rel" 2>/dev/null)" ] \
+      || problems+=("the plan resolves $rel to '${src:-nothing}' instead of $rel in the tree it installs from")
+    n="$(printf '%s\n' "$rows" | awk -F'\t' -v s="$rel" '$2 == s { print $3; exit }')"
+    [ "$n" = "$dest" ] || problems+=("the plan links '${n:-nothing}' where the table settles $dest")
+  done
+  n="$(printf '%s\n' "$rows" | grep -c .)"
+  [ "$n" -eq "${#b_rel[@]}" ] \
+    || problems+=("the plan carries $n destination(s) but the install table settles ${#b_rel[@]}")
+
+  # The fallback is only half the rule; an explicit XDG root has to be the one the plan uses.
+  BOOT_EXTRA=("XDG_CONFIG_HOME=$h/xdgconfig")
+  out="$(boot_run "$stage" "$h" scripts/bootstrap.sh 2>&1)"
+  rc=$?
+  BOOT_EXTRA=()
+  [ "$rc" -eq 0 ] || problems+=("the dry run with an explicit XDG_CONFIG_HOME exits $rc: $(boot_first "$out")")
+  printf '%s\n' "$out" | grep -qF "$h/xdgconfig/" \
+    || problems+=('the plan resolves a destination through $HOME/.config although XDG_CONFIG_HOME was set')
+  [ "$hash_after" = "$(boot_tree "$h")" ] \
+    || problems+=('the dry run with an explicit XDG_CONFIG_HOME changed the fabricated $HOME')
+
+  # ---- the artifact guard, measured where the artifact genuinely is absent ----
+  nb="$BOOT_SB/no-binary"
+  noh="$(boot_home nobin)"
+  mkdir -p "$nb/scripts" "$nb/hypr" || {
+    printf 'cannot stage the no-binary copy of the scripts\n'
+    return 1
+  }
+  cp "$repo/scripts/bootstrap.sh" "$repo/scripts/rollback.sh" "$nb/scripts/" \
+    || {
+      printf 'cannot copy the scripts into the no-binary stage\n'
+      return 1
+    }
+  out="$(boot_run "$nb" "$noh" scripts/bootstrap.sh --apply 2>&1)"
+  rc=$?
+  [ "$rc" -eq 3 ] \
+    || problems+=("--apply without $BOOT_BIN_REL exits $rc, §7 reserves exit 3 for that refusal: $(boot_first "$out")")
+  printf '%s\n' "$out" | grep -qF "$BOOT_BIN_REL" \
+    || problems+=("the artifact refusal does not name the binary it wants: $(boot_first "$out")")
+  printf '%s\n' "$out" | grep -qF 'cargo build --release' \
+    || problems+=('the artifact refusal does not hand over the command that builds the artifact')
+  for i in "${!b_rel[@]}"; do
+    dest="$(boot_dest_of "${b_var[$i]}" "$noh")" || continue
+    [ ! -L "$dest" ] || problems+=('--apply linked a destination after refusing for the missing artifact')
+  done
+  [ ! -e "$(boot_manifest_of "$noh")" ] \
+    || problems+=('--apply recorded a manifest after refusing for the missing artifact')
+
+  # ---- apply, then apply again ----
+  h="$(boot_home apply)"
+  manifest="$(boot_manifest_of "$h")"
+  out="$(boot_run "$stage" "$h" scripts/bootstrap.sh --apply 2>&1)"
+  rc=$?
+  [ "$rc" -eq 0 ] || problems+=("--apply on an empty home exits $rc: $(boot_first "$out")")
+  [ -f "$manifest" ] || problems+=('--apply linked destinations without recording a manifest')
+  n="$(awk -F'\t' 'NF == 3' "$manifest" 2>/dev/null | grep -c .)"
+  [ "${n:-0}" -eq "${#b_rel[@]}" ] \
+    || problems+=("the manifest holds $n pair(s) for a plan of ${#b_rel[@]}")
+  for i in "${!b_rel[@]}"; do
+    dest="$(boot_dest_of "${b_var[$i]}" "$h")" || continue
+    [ -L "$dest" ] || problems+=("--apply left $dest unlinked")
+    [ "$(realpath -- "$dest" 2>/dev/null)" = "$(realpath -- "$stage/${b_rel[$i]}" 2>/dev/null)" ] \
+      || problems+=("$dest does not resolve to ${b_rel[$i]} in this checkout")
+    state="$(boot_linked "$manifest" "$dest")"
+    [ "$state" = "linked" ] \
+      || problems+=("a pair this run created is recorded as '${state:-nothing}', so the undo cannot claim it")
+  done
+  hash_before="$(boot_tree "$h")"
+  man_hash="$(boot_hash "$manifest")"
+  out="$(boot_run "$stage" "$h" scripts/bootstrap.sh --apply 2>&1)"
+  rc=$?
+  [ "$rc" -eq 0 ] || problems+=("the second --apply exits $rc: $(boot_first "$out")")
+  printf '%s\n' "$out" | grep -qF ' OK ' \
+    || problems+=('the second --apply does not read the link it made as OK, so applying is not idempotent')
+  [ "$(boot_hash "$manifest")" = "$man_hash" ] \
+    || problems+=('the manifest is not byte-stable across two applies, so an undo cannot be checked against it')
+  [ "$(boot_tree "$h")" = "$hash_before" ] || problems+=('the second --apply changed the tree')
+
+  # ---- status over an applied home ----
+  out="$(boot_run "$stage" "$h" scripts/bootstrap.sh --status 2>&1)"
+  rc=$?
+  [ "$rc" -eq 0 ] || problems+=("--status on an applied home exits $rc: $(boot_first "$out")")
+  printf '%s\n' "$out" | grep -qF 'LINKED' || problems+=('--status does not report the link it can see on disk')
+  printf '%s\n' "$out" | grep -qF 'agree' || problems+=('--status reads the plan, the disk and the manifest without a verdict')
+  [ "$(boot_tree "$h")" = "$hash_before" ] || problems+=('the status call changed the fabricated $HOME')
+
+  # ---- the conflict guard ----
+  for i in "${!b_rel[@]}"; do
+    ch="$(boot_home "conflict-dir-$i")"
+    dest="$(boot_dest_of "${b_var[$i]}" "$ch")" || continue
+    mkdir -p "$dest/owner-file"
+    printf 'keep me\n' >"$dest/owner-file/notes.txt"
+    hash_before="$(boot_tree "$ch")"
+    out="$(boot_run "$stage" "$ch" scripts/bootstrap.sh 2>&1)"
+    rc=$?
+    printf '%s\n' "$out" | grep -qF 'CONFLICT' \
+      || problems+=("a real directory at $dest is not labelled CONFLICT: $(boot_first "$out")")
+    [ "$rc" -ne 0 ] || problems+=('the plan exits 0 although a destination collides with what the owner has')
+    out="$(boot_run "$stage" "$ch" scripts/bootstrap.sh --apply 2>&1)"
+    rc=$?
+    printf '%s\n' "$out" | grep -qF 'nothing linked' \
+      || problems+=("--apply over a collision does not say the whole batch was refused: $(boot_first "$out")")
+    [ -z "$(find "$ch" -name '*.bak' -print -quit 2>/dev/null)" ] \
+      || problems+=('--apply copied the colliding destination aside instead of refusing it')
+    [ "$rc" -ne 0 ] || problems+=("--apply over a colliding $dest reports success, so the batch is not refused")
+    [ ! -e "$(boot_manifest_of "$ch")" ] || problems+=('--apply recorded a manifest for a batch it refused')
+    [ -f "$dest/owner-file/notes.txt" ] || problems+=("--apply overwrote what was already at $dest")
+    [ "$(boot_tree "$ch")" = "$hash_before" ] \
+      || problems+=("--apply over a colliding $dest touched the fabricated \$HOME")
+
+    ch="$(boot_home "conflict-link-$i")"
+    dest="$(boot_dest_of "${b_var[$i]}" "$ch")" || continue
+    mkdir -p "$ch/elsewhere"
+    ln -s "$ch/elsewhere" "$dest"
+    out="$(boot_run "$stage" "$ch" scripts/bootstrap.sh --apply 2>&1)"
+    rc=$?
+    [ "$rc" -ne 0 ] || problems+=("--apply accepted a destination already linked somewhere else: $dest")
+    [ "$(realpath -- "$dest" 2>/dev/null)" = "$(realpath -- "$ch/elsewhere")" ] \
+      || problems+=('--apply retargeted a foreign link it had only reported as a conflict')
+    [ ! -e "$(boot_manifest_of "$ch")" ] || problems+=('--apply recorded a manifest for a link it never made')
+  done
+
+  # ---- the undo ----
+  rh="$(boot_home undo)"
+  out="$(boot_run "$stage" "$rh" scripts/bootstrap.sh --apply 2>&1)"
+  [ $? -eq 0 ] || problems+=("the undo case never reached an applied home: $(boot_first "$out")")
+  out="$(boot_run "$stage" "$rh" scripts/rollback.sh 2>&1)"
+  rc=$?
+  [ "$rc" -eq 0 ] || problems+=("rollback over a clean install exits $rc: $(boot_first "$out")")
+  printf '%s\n' "$out" | grep -qF ' removed,' || problems+=('rollback does not count what it removed')
+  for i in "${!b_rel[@]}"; do
+    dest="$(boot_dest_of "${b_var[$i]}" "$rh")" || continue
+    [ ! -e "$dest" ] && [ ! -L "$dest" ] || problems+=("rollback left $dest behind")
+    [ -e "$stage/${b_rel[$i]}" ] || problems+=("rollback deleted ${b_rel[$i]} from the staged tree, which it only ever linked")
+  done
+  [ ! -e "$(boot_manifest_of "$rh")" ] || problems+=('rollback kept the manifest after undoing its last pair')
+  out="$(boot_run "$stage" "$rh" scripts/bootstrap.sh --status 2>&1)"
+  rc=$?
+  [ "$rc" -eq 0 ] || problems+=("--status after a full undo exits $rc: $(boot_first "$out")")
+  printf '%s\n' "$out" | grep -qF 'ABSENT' || problems+=('--status after a full undo does not see the destination gone')
+  printf '%s\n' "$out" | grep -qF 'agree' || problems+=('--status after a full undo leaves the manifest in disagreement')
+
+  # A pair that was already correct on disk predates this repo, so undoing the install must not undo it.
+  rh="$(boot_home adopted)"
+  for i in "${!b_rel[@]}"; do
+    dest="$(boot_dest_of "${b_var[$i]}" "$rh")" || continue
+    mkdir -p "$(dirname -- "$dest")"
+    ln -s "$stage/${b_rel[$i]}" "$dest"
+  done
+  out="$(boot_run "$stage" "$rh" scripts/bootstrap.sh --apply 2>&1)"
+  [ $? -eq 0 ] || problems+=("--apply refused a home whose links were already correct: $(boot_first "$out")")
+  for i in "${!b_rel[@]}"; do
+    dest="$(boot_dest_of "${b_var[$i]}" "$rh")" || continue
+    state="$(boot_linked "$(boot_manifest_of "$rh")" "$dest")"
+    [ "$state" = "adopted" ] \
+      || problems+=("a link this repo inherited is recorded as '${state:-nothing}'; only a link it created may be undone")
+  done
+  out="$(boot_run "$stage" "$rh" scripts/rollback.sh 2>&1)"
+  rc=$?
+  [ "$rc" -eq 0 ] || problems+=("rollback over an adopted pair exits $rc: $(boot_first "$out")")
+  for i in "${!b_rel[@]}"; do
+    dest="$(boot_dest_of "${b_var[$i]}" "$rh")" || continue
+    [ -L "$dest" ] || problems+=("rollback removed $dest, an adopted pair this repo never created")
+  done
+  out="$(boot_run "$stage" "$rh" scripts/bootstrap.sh --status 2>&1)"
+  printf '%s\n' "$out" | grep -qF 'ADOPTED' || problems+=('--status cannot tell an adopted pair from a linked one')
+
+  # Retargeted after the install, and replaced by a real directory, are both cases where the row in the
+  # manifest is true about history and false about the disk: undo has to refuse and say so.
+  rh="$(boot_home retargeted)"
+  boot_run "$stage" "$rh" scripts/bootstrap.sh --apply >/dev/null 2>&1
+  mkdir -p "$rh/elsewhere"
+  for i in "${!b_rel[@]}"; do
+    dest="$(boot_dest_of "${b_var[$i]}" "$rh")" || continue
+    [ -L "$dest" ] && rm -- "$dest"
+    ln -s "$rh/elsewhere" "$dest"
+  done
+  out="$(boot_run "$stage" "$rh" scripts/rollback.sh 2>&1)"
+  rc=$?
+  [ "$rc" -ne 0 ] || problems+=('rollback exited 0 while leaving a link it could not undo in place')
+  for i in "${!b_rel[@]}"; do
+    dest="$(boot_dest_of "${b_var[$i]}" "$rh")" || continue
+    [ "$(realpath -- "$dest" 2>/dev/null)" = "$(realpath -- "$rh/elsewhere")" ] \
+      || problems+=('rollback removed a link the owner had retargeted somewhere else')
+    [ "$(boot_linked "$(boot_manifest_of "$rh")" "$dest")" = "linked" ] \
+      || problems+=('rollback dropped the manifest row it could not honour')
+  done
+
+  rh="$(boot_home replaced)"
+  boot_run "$stage" "$rh" scripts/bootstrap.sh --apply >/dev/null 2>&1
+  for i in "${!b_rel[@]}"; do
+    dest="$(boot_dest_of "${b_var[$i]}" "$rh")" || continue
+    [ -L "$dest" ] && rm -- "$dest"
+    mkdir -p "$dest"
+    printf 'owner wrote this\n' >"$dest/real-file"
+    hash_before="$(boot_tree "$dest")"
+    out="$(boot_run "$stage" "$rh" scripts/rollback.sh 2>&1)"
+    rc=$?
+    [ "$rc" -ne 0 ] || problems+=('rollback exited 0 over a real directory that no manifest row may authorise removing')
+    [ "$(boot_tree "$dest")" = "$hash_before" ] || problems+=('rollback touched a real directory that replaced its link')
+  done
+
+  # The manifest outlives the disk it describes whenever the owner unlinks by hand; a fresh install has to
+  # earn the `linked` state again rather than inherit the stale `adopted` row.
+  rh="$(boot_home relinked)"
+  boot_run "$stage" "$rh" scripts/bootstrap.sh --apply >/dev/null 2>&1
+  for i in "${!b_rel[@]}"; do
+    dest="$(boot_dest_of "${b_var[$i]}" "$rh")" || continue
+    [ -L "$dest" ] && rm -- "$dest"
+  done
+  out="$(boot_run "$stage" "$rh" scripts/bootstrap.sh --apply 2>&1)"
+  [ $? -eq 0 ] || problems+=("the install after a hand-removed link failed: $(boot_first "$out")")
+  for i in "${!b_rel[@]}"; do
+    dest="$(boot_dest_of "${b_var[$i]}" "$rh")" || continue
+    state="$(boot_linked "$(boot_manifest_of "$rh")" "$dest")"
+    [ "$state" = "linked" ] \
+      || problems+=("a link this run recreated is recorded as '${state:-nothing}', so rollback would leave it")
+  done
+  out="$(boot_run "$stage" "$rh" scripts/rollback.sh 2>&1)"
+  rc=$?
+  [ "$rc" -eq 0 ] || problems+=("rollback over a relinked pair exits $rc: $(boot_first "$out")")
+
+  # An undo with nothing recorded is a no-op, not a failure.
+  rh="$(boot_home nothing)"
+  out="$(boot_run "$stage" "$rh" scripts/rollback.sh 2>&1)"
+  rc=$?
+  [ "$rc" -eq 0 ] || problems+=("rollback without a manifest exits $rc: $(boot_first "$out")")
+  printf '%s\n' "$out" | grep -qF 'no manifest' || problems+=('rollback without a manifest does not say the state is empty')
+
+  # ---- what must never have happened at all ----
+  [ ! -s "$BOOT_SB/calls.log" ] \
+    || problems+=("the install path called: $(tr '\n' ';' <"$BOOT_SB/calls.log")")
+  [ "$(boot_tree "$repo/hypr")" = "$tree_hypr" ] || problems+=('the install path wrote into the repo source it links')
+  [ "$(boot_tree "$repo/docs")" = "$tree_docs" ] || problems+=('the install path wrote into the repo docs')
+
+  if [ ${#problems[@]} -gt 0 ]; then
+    printf '%s\n' "${problems[@]}"
+    return 1
+  fi
+
+  printf 'bootstrap: %d settled destination(s) from %s matched pair-for-pair by the plan, which follows an explicit XDG_CONFIG_HOME; the dry run and the status call leave a fabricated $HOME byte-identical; --apply links the destination to the staged tree, records it as linked, and a second --apply moves neither the tree nor the manifest hash; --apply with no artifact at that path refuses at exit 3 having written nothing; a real directory and a foreign link are both labelled CONFLICT and refuse the whole batch with no manifest and no byte changed; rollback unlinks only what it recorded as linked, keeps an adopted pair, refuses a retargeted link and a replaced directory at exit 1, and leaves --status clean afterwards; a stale manifest row cannot cost a recreated link its provenance; the counting sudo and git stubs on PATH were never called, the scripts the row ran are byte-identical to the tracked files, and the checkout tree is untouched\n' \
+    "${#b_rel[@]}" "$BOOT_DOC"
+  return 0
+}
+
+check_bootstrap() {
+  # No cargo here on purpose: the staged artifact is a stub because §7's rule only tests that a binary
+  # exists at that path, and building a release daemon for an installer row would put a gated command
+  # (docs/SPEC.md §7, named yes) inside every gate run without measuring one byte of the daemon.
+  check_bootstrap_impl .
+}
+
+
 # ---- spec table ----
 
 SPEC_GROUP=()
@@ -2833,7 +3287,7 @@ add_spec "Screenshot + pidfile" "screenshot" "T017" check_unimplemented
 add_spec "Autostart parity" "autostart" "T018" check_unimplemented
 add_spec "Autostart parity" "notification claim" "T011" check_notification_claim
 
-add_spec "Bootstrap + session entry" "bootstrap" "T012" check_unimplemented
+add_spec "Bootstrap + session entry" "bootstrap" "T012" check_bootstrap
 add_spec "Bootstrap + session entry" "session entry" "T021" check_unimplemented
 
 # ---- --break fixtures: plant one fault, run the real check against it ----
@@ -2853,6 +3307,7 @@ break_supported() {
     "window geometry") return 0 ;;
     "UI state") return 0 ;;
     "notification claim") return 0 ;;
+    bootstrap) return 0 ;;
   esac
   return 1
 }
@@ -3697,6 +4152,154 @@ break_eval() {
       printf 'planted family without Vietnamese coverage: %s\n' "$fam"
       check_fonts_vietnamese_impl "$sb"
       ;;
+    "bootstrap")
+      local fake="$OUT/break/bootstrap-root" missed="" fault rc out want bs rb landed
+      landed() {
+        grep -qF "$1" "$2" || {
+          printf 'the fixture did not plant %s\n' "$fault"
+          return 1
+        }
+      }
+      # One fresh copy per fault: every plant edits one of the two install scripts, and the row stages from
+      # the tree it is handed, so the copy is the restore. Each want names the guard a plant is meant to
+      # trip, which is the difference between a row that reddens and a row that notices.
+      for fault in sudo-call git-call recursive-remove checkout-undo plan-drift-source plan-drift-dest \
+        plan-extra-dest dry-run-writes status-writes artifact-guard conflict-label conflict-accepted \
+        auto-backup manifest-unstable stale-provenance adopted-removed retargeted-removed script-missing; do
+        rm -rf -- "$fake"
+        mkdir -p "$fake/scripts" "$fake/docs" "$fake/hypr/config"
+        cp "$ROOT/scripts/bootstrap.sh" "$ROOT/scripts/rollback.sh" "$fake/scripts/"
+        cp "$ROOT/docs/architecture.md" "$fake/docs/architecture.md"
+        cp -R "$ROOT/hypr/." "$fake/hypr/"
+        bs="$fake/scripts/bootstrap.sh"
+        rb="$fake/scripts/rollback.sh"
+        case "$fault" in
+          sudo-call)
+            sed -i 's#^    ln -s -- "\$src" "\$dest" || die#    sudo ln -s -- "$src" "$dest" || die#' "$bs"
+            landed 'sudo ln -s -- "$src"' "$bs" || return 1
+            want='reaches for sudo'
+            ;;
+          git-call)
+            sed -i 's#^MODE=plan$#git rev-parse HEAD >/dev/null 2>/dev/null || true\nMODE=plan#' "$bs"
+            landed 'git rev-parse HEAD' "$bs" || return 1
+            want='shells out to git'
+            ;;
+          recursive-remove)
+            sed -i 's#^  rm -- "\$dest" || die#  rm -r -- "$dest" || die#' "$rb"
+            landed 'rm -r -- "$dest"' "$rb" || return 1
+            want='removes a whole tree'
+            ;;
+          checkout-undo)
+            sed -i 's#^  rm -- "\$dest" || die "cannot remove \$dest"$#  git checkout -- "$dest" || rm -f -- "$dest"#' "$rb"
+            landed 'git checkout -- "$dest"' "$rb" || return 1
+            want='undoes with checkout'
+            ;;
+          plan-drift-source)
+            sed -i 's#^PLAN=("hypr#PLAN=("hyprland#' "$bs"
+            landed 'PLAN=("hyprland' "$bs" || return 1
+            want='no CREATE row for that source'
+            ;;
+          plan-drift-dest)
+            sed -i 's#\$CONFIG_HOME/hypr")#$CONFIG_HOME/hyprland")#' "$bs"
+            landed '$CONFIG_HOME/hyprland")' "$bs" || return 1
+            want='the plan links'
+            ;;
+          plan-extra-dest)
+            sed -i 's#^PLAN=(.*)$#&\nPLAN+=("scripts${TAB}$REPO/scripts${TAB}$CONFIG_HOME/cattinum-scripts")#' "$bs"
+            landed 'CONFIG_HOME/cattinum-scripts' "$bs" || return 1
+            want='but the install table settles'
+            ;;
+          dry-run-writes)
+            sed -i 's#^  binary_ready ||$#  ln -s -- "$REPO/hypr" "$CONFIG_HOME/hypr" 2>/dev/null\n  binary_ready ||#' "$bs"
+            landed 'ln -s -- "$REPO/hypr" "$CONFIG_HOME/hypr"' "$bs" || return 1
+            want='the dry run changed the fabricated'
+            ;;
+          status-writes)
+            sed -i "s#^  printf 'bootstrap: status.*#  ln -s -- \"\$REPO/hypr\" \"\$CONFIG_HOME/status-probe\" 2>/dev/null#" "$bs"
+            landed 'CONFIG_HOME/status-probe' "$bs" || return 1
+            want='the status call changed'
+            ;;
+          artifact-guard)
+            sed -i 's#^  \[ -x "\$BIN" \]$#  true#' "$bs"
+            grep -qF '  true' "$bs" || {
+              printf 'the fixture did not remove the artifact guard\n'
+              return 1
+            }
+            want='§7 reserves exit 3'
+            ;;
+          conflict-label)
+            sed -i 's#      reason="a real file or directory already sits there"#      reason=""#' "$bs"
+            grep -qF 'a real file or directory already sits there' "$bs" && {
+              printf 'the fixture left the conflict reason in place\n'
+              return 1
+            }
+            want='not labelled CONFLICT'
+            ;;
+          conflict-accepted)
+            sed -i 's#    die "refusing the batch#    note "refusing the batch#' "$bs"
+            grep -qF 'die "refusing the batch' "$bs" && {
+              printf 'the fixture left the batch refusal fatal\n'
+              return 1
+            }
+            want='so the batch is not refused'
+            ;;
+          auto-backup)
+            sed -i 's#    die "refusing the batch#    cp -a -- "$CONFIG_HOME/hypr" "$CONFIG_HOME/hypr.bak"\n    die "refusing the batch#' "$bs"
+            landed 'cp -a -- "$CONFIG_HOME/hypr"' "$bs" || return 1
+            want='copied the colliding destination aside'
+            ;;
+          manifest-unstable)
+            sed -i 's#^    mv -f -- "\$tmp" "\$MANIFEST" || {$#    printf "%s\\n" "$(date +%s%N)" >>"$tmp"\n    mv -f -- "$tmp" "$MANIFEST" || {#' "$bs"
+            landed 'date +%s%N' "$bs" || return 1
+            want='not byte-stable'
+            ;;
+          stale-provenance)
+            sed -i 's#    if \[ "\${STATES\[\$i\]}" = "CREATE" \]; then#    if false; then#' "$bs"
+            grep -qF '= "CREATE" ]; then' "$bs" && {
+              printf 'the fixture left the provenance rule in place\n'
+              return 1
+            }
+            want='so the undo cannot claim it'
+            ;;
+          adopted-removed)
+            sed -i 's#^  if \[ "\$state" != linked \]; then#  if false; then#' "$rb"
+            grep -qF '"$state" != linked' "$rb" && {
+              printf 'the fixture left the adopted guard in place\n'
+              return 1
+            }
+            want='adopted pair this repo never created'
+            ;;
+          retargeted-removed)
+            sed -i 's#^  if \[ -z "\$wanted" \].*#  if false; then#' "$rb"
+            grep -qF 'resolved" != "$wanted' "$rb" && {
+              printf 'the fixture left the retarget guard in place\n'
+              return 1
+            }
+            want='leaving a link it could not undo'
+            ;;
+          script-missing)
+            rm -- "$fake/scripts/rollback.sh"
+            want='scripts/rollback.sh is missing'
+            ;;
+        esac
+        out="$(check_bootstrap_impl "$fake" 2>&1)"
+        rc=$?
+        if [ "$rc" -eq 0 ]; then
+          missed="$missed $fault"
+        elif ! printf '%s\n' "$out" | grep -qF "$want"; then
+          printf '%s -> the guard named %s never fired, only: %s\n' "$fault" "$want" "$(printf '%s' "$out" | head -2 | tr '\n' ';' | sed 's/;$//')"
+          missed="$missed $fault"
+        else
+          printf '%s -> %s\n' "$fault" "$(printf '%s' "$out" | head -1)"
+        fi
+      done
+      if [ -n "$missed" ]; then
+        printf 'the row stayed green with%s planted\n' "$missed"
+        return 0
+      fi
+      return 1
+      ;;
+
     *)
       echo "no break fixture for: $name"
       return 1
