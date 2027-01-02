@@ -4,6 +4,7 @@ import QtQuick
 import Quickshell
 import Quickshell.Io
 import Quickshell.Services.Notifications
+import Quickshell.Wayland
 import "../theme"
 
 // The notification surface, plus the one guard that decides whether this shell may hold the bus name at
@@ -13,10 +14,21 @@ import "../theme"
 PanelWindow {
     id: root
 
-    anchors: ["top", "right"]
+    // shell.qml passes the bar's own height so a card never hides under the bar it shares the top edge
+    // with; zero is the value that leaves the window in the corner on its own.
+    property real topMargin: 0
+
+    // `anchors` is a value type of four bools (left/right/top/bottom), not a string list: the list form
+    // anchors nothing and the compositor centres the surface. A window with no implicit size keeps its
+    // default 100x100, which is why the stack below is what sizes this window.
+    anchors.top: true
+    anchors.right: true
+    implicitWidth: stack.implicitWidth
+    implicitHeight: stack.implicitHeight
     exclusiveZone: 0
     focusable: false
     color: "transparent"
+    WlrLayershell.namespace: "cattinum-notifications"
 
     // A card is the only reason this window exists, so an empty bus leaves no surface on any monitor.
     visible: root.live > 0
@@ -115,8 +127,13 @@ PanelWindow {
     Component.onCompleted: probe.running = true
 
     Column {
+        id: stack
         spacing: 6
         padding: 8
+        // The bar gap is padding rather than the window's `margins`: QuickShell exports `Margins` as an
+        // opaque value type, so a `margins.top` binding is invisible to qmllint and would sit outside the
+        // member law that grades this tree, while padding is part of the stack's own implicit height.
+        topPadding: root.topMargin + 8
 
         // The rows come from the server's own model, so a notification the bus drops leaves the list
         // without anything in the shell having to re-read it.
