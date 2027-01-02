@@ -41,7 +41,9 @@ ShellRoot {
         implicitWidth: 240
         implicitHeight: 96
         color: "transparent"
-        WlrLayershell.namespace: "cattinum-osd"
+        // No `WlrLayershell` attachment here: a FloatingWindow has no layer-shell surface behind it, and
+        // writing one aborts the config cascade without printing an error, killing every object created
+        // after it. The row `window geometry` keeps this off the tree.
 
         Osd {
             anchors.fill: parent

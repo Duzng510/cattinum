@@ -73,6 +73,10 @@ PanelWindow {
     // Typed so the linter checks the members against the installed type info instead of passing a `var`
     // straight through: `closed` is what makes the count follow the bus rather than a clock.
     function arrive(incoming: Notification) {
+        // Without this the notification is delivered and forgotten: `trackedNotifications` only lists the
+        // ones an owner marked, so an untracked arrival leaves the repeater empty and the window collapses
+        // to its own padding (the 16x50 sliver measured in docs/tasks/T011-notifications.md).
+        incoming.tracked = true;
         root.live += 1;
         incoming.closed.connect(() => {
             if (root.live > 0)
@@ -147,8 +151,13 @@ PanelWindow {
                 // whole config load, which is a black screen rather than a missing card.
                 required property var modelData
 
-                width: 320
-                height: body.implicitHeight + 20
+                // The window sizes from this delegate's *implicit* size, and a Rectangle's implicit size
+                // ignores its own `width`/`height`: written without these two the stack collapses to its
+                // padding and the card is clipped to a 16x50 sliver.
+                implicitWidth: 320
+                implicitHeight: body.implicitHeight + 20
+                width: implicitWidth
+                height: implicitHeight
                 radius: 8
                 color: CatPalette.crust
                 border.color: CatPalette.border
@@ -170,9 +179,11 @@ PanelWindow {
                         font.pointSize: CatPalette.uiFontSize
                     }
 
+                    // Wrapped rather than elided: the message body is the payload, so a long one grows the
+                    // card instead of losing its tail.
                     Text {
                         width: body.width
-                        elide: Text.ElideRight
+                        wrapMode: Text.Wrap
                         text: card.modelData.body
                         color: CatPalette.text_dim
                         font.family: CatPalette.uiFont

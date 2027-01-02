@@ -1740,9 +1740,19 @@ check_singleton_names() {
 # allowed to set its height. Nested window declarations are not graded (none exist in this tree).
 QML_WINDOW_AWK='
 function strip(s) { gsub(/"[^"]*"/, "S", s); gsub(/\/\/.*/, "", s); return s }
-FNR == 1 { win = ""; depth = 0 }
+FNR == 1 { win = ""; depth = 0; blk = 0 }
 {
-  line = strip($0)
+  # Block comments are blanked with state: a clause inside one must not hide from the scan, and a clause
+  # commented out must not raise a hit.
+  raw = $0
+  if (blk) {
+    if (match(raw, /\*\//)) { raw = substr(raw, RSTART + RLENGTH); blk = 0 } else { raw = "" }
+  }
+  if (match(raw, /\/\*/)) {
+    head = substr(raw, 1, RSTART - 1); rest = substr(raw, RSTART + 2)
+    if (match(rest, /\*\//)) raw = head substr(rest, RSTART + RLENGTH); else { raw = head; blk = 1 }
+  }
+  line = strip(raw)
   if (line ~ /anchors[ \t]*:[ \t]*\[/)
     printf "%s:%d: anchors written as a list, which anchors nothing (the type is four bools: anchors.top: true)\n", FILENAME, FNR
   opn = gsub(/\{/, "{", line); clos = gsub(/\}/, "}", line)
@@ -1753,6 +1763,8 @@ FNR == 1 { win = ""; depth = 0 }
       windline = FNR; startdepth = depth; has_w = 0; has_h = 0; badsize = ""
     }
   } else {
+    if (win == "FloatingWindow" && depth > startdepth && line ~ /WlrLayershell[ \t]*\./)
+      printf "%s:%d: FloatingWindow carries a WlrLayershell attachment, which has no layer-shell surface to bind and aborts the config load without an error\n", FILENAME, FNR
     if (depth == startdepth + 1) {
       if (line ~ /^[ \t]*implicitWidth[ \t]*:/) has_w = 1
       if (line ~ /^[ \t]*implicitHeight[ \t]*:/) has_h = 1
@@ -1783,7 +1795,7 @@ check_window_geometry_impl() {
     printf '%s\n' "$hits"
     return 1
   fi
-  printf 'window geometry: %d QML file(s) and %d window object(s), every window naming implicitWidth and implicitHeight at its own level, no anchors list, no direct window size\n' "${#files[@]}" "$nwin"
+  printf 'window geometry: %d QML file(s) and %d window object(s), every window naming implicitWidth and implicitHeight at its own level, no anchors list, no direct window size, no WlrLayershell on a FloatingWindow\n' "${#files[@]}" "$nwin"
   return 0
 }
 
@@ -3454,7 +3466,7 @@ break_eval() {
       ;;
     "window geometry")
       local fake="$OUT/break/qml-window-root" missed="" fault rc out want
-      for fault in list-anchors no-implicit-size deprecated-size; do
+      for fault in list-anchors no-implicit-size deprecated-size layershell-on-floating; do
         want=""
         # A fresh copy per fault: these plants edit the shipped windows and the row reads the tree it is
         # given, so the copy is the restore.
@@ -3491,6 +3503,17 @@ break_eval() {
               return 1
             }
             want='sets height directly'
+            ;;
+          layershell-on-floating)
+            # The clause that shipped on the OSD window: it parses, qmllint accepts it, and at runtime it
+            # aborts the config cascade so every object declared after it silently stops existing. Planted
+            # on the FloatingWindow only, because the same clause on the bar's PanelWindow is legal.
+            sed -i 's#^        implicitHeight: 96$#        implicitHeight: 96\n        WlrLayershell.namespace: "probe"#' "$fake/quickshell/shell.qml"
+            grep -qF 'WlrLayershell.namespace: "probe"' "$fake/quickshell/shell.qml" || {
+              printf 'the fixture did not plant a WlrLayershell clause on the FloatingWindow\n'
+              return 1
+            }
+            want='carries a WlrLayershell attachment'
             ;;
         esac
         out="$(check_window_geometry_impl "$fake" 2>&1)"
