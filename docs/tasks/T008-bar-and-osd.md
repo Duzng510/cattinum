@@ -61,6 +61,46 @@ Each row's self-test is fixtures, not assertions about the repo: `QML parameters
 
 **CI is not the same machine.** The runner prints `GATE: PASS (21 pass, 11 skip)`: `OSD sources` reads `SKIP (no Qt6 qmllint on this host)`, which §217 makes legal and which means the member-existence half of this row is graded **only on a host with QuickShell installed**. The two scanner rows have no such dependency and do run there — the log shows both their PASS literals — so what CI certifies about T008 is clause placement and handler discipline, and nothing about whether the QML names real library members. The other four skips on CI are the pre-existing host-tool ones (Hyprland, the terminal trio, the Vietnamese font family).
 
+## After merge: the first defect only a live run could show (2027-01-02)
+
+The owner ran the shell for the first time (`qs -p quickshell/shell.qml`) and the config refused to load:
+
+```
+ERROR: Failed to load configuration
+ERROR:   caused by @shell.qml[20:9]: Type Bar unavailable
+ERROR:   caused by @bar/Bar.qml[18:21]: Invalid property assignment: "implicitHeight" is a read-only property
+```
+
+`Bar.qml`'s root object is a `Row`, and Qt's Positioners compute their implicit size from their children plus padding, so `implicitWidth`/`implicitHeight` are read-only on them. The row had shipped `implicitHeight: Palette.uiFontSize * 2 + padding * 2` — a hand-written copy of a number the Positioner already produces. One illegal clause aborted the component, which made `Bar` unavailable at its only call site, which aborted the whole config: exactly the black-screen class §263 names, arriving through a different property than the one the group was built for.
+
+**qmllint is blind to it, measured.** The linter that graded this file exits `0` with no output on a minimal pure-QtQuick reproduction (`Row { padding: 6; implicitHeight: 28 + padding * 2 }`), while `/usr/lib/qt6/bin/qmlscene` on the same file prints `a_binding.qml:10:21: Invalid property assignment: "implicitHeight" is a read-only property` — the owner's message, same column arithmetic, Qt 6.12.1. So the fix cannot be "make the lint catch it"; it is a scanner of the same shape as the other two rows in this group.
+
+**The new gate step is `positioner size`** (this row, same group, arriving in PR #11 rather than in T008's own commit, so the rollback paragraph below still describes T008 as merged). `QML_POSITIONER_AWK` keeps the object stack the way `view clauses` does — strings and comments stripped, so a comment naming the property is not a hit — and reports an `implicitWidth`/`implicitHeight` clause whose *enclosing* object is `Row`/`Column`/`Grid`/`Flow`/`Rows`/`Columns`. Layout types are deliberately absent: `RowLayout` is an `Item` there and the property is writable. The self-test is two positives (a `Row` height, a `Column` width) and three negatives (the clause on an `Item`, the clause on a child `Rectangle` inside a `Row`, the clause inside a comment), and `--break "positioner size"` restores the literal line into a copy of the tree, proves it landed, and requires the FAIL to name the guard.
+
+**The number survives its own removal.** Measured on this host with `/usr/lib/qt6/bin/qmltestrunner` on a replica of the bar (pills at `uiFontSize * 2` = 22 px, three `Text`s at point size 11, `spacing: 12`, `padding: 6`):
+
+```
+with pill    implicitHeight = 34
+no pill      implicitHeight = 31
+old formula  uiFontSize*2 + padding*2 = 34
+```
+
+With workspaces present the Positioner computes the same 34 the formula claimed, so `shell.qml:17 exclusiveZone: bar.implicitHeight` is unchanged where it matters. With none yet reported the honest answer is 31 (the clock cell is the tallest child), which is 3 px shorter than a formula that cannot see whether any pill exists — the bar would have asked Hyprland for a 34 px zone while showing a shorter one.
+
+Runs taken with the fix in the tree (`29 pass` is the same 28 that PR #10 closed with, plus this row):
+
+```
+PASS | QML parameters + view clauses | positioner size | positioner size: 8 QML files scanned, no implicit size written on a Positioner (self-test flags a Row height and a Column width, passes an Item, a child Rectangle and a comment)
+GATE: PASS (29 pass, 5 skip)   exit 0
+
+FAIL | QML parameters + view clauses | positioner size | positioner-size guard -> …/tools/out/break/qml-positioner-root/quickshell/bar/Bar.qml:18: implicitHeight assigned on Row, whose implicit size is read-only
+GATE: FAIL (1 check(s) failed, 28 pass, 5 skip)   exit 1
+```
+
+The plant lands on line 18 of the copy, which is the line the owner's error named. The three neighbours were re-proven in the same tree, each still failing only its own guard: `OSD sources` → `Member "osdVisivle" not found on type "Ui"`, `QML parameters` → `Osd.qml:174: handler body reads an implicit Qt parameter`, `view clauses` → `Bar.qml:26: model clause on Column, which is not a view` — all three at `GATE: FAIL (1 check(s) failed, 28 pass, 5 skip)`.
+
+**Boundary that stays.** QuickShell ships `linktarget` only (`/usr/lib/qt6/qml/Quickshell/` has no plugin `.so`), so no runner on this host can load `quickshell/shell.qml` and this class is proven by source scan here plus the owner's live run. Re-running `qs -p quickshell/shell.qml` after this fix is the only true judge of "the config loads"; the gate claims the property rule, not the display.
+
 ## Yellow-light choices
 
 - **`CoreClient` keeps the whole snapshot as one `var`.** Copying fields into declared properties would invent a surface the protocol doc has not agreed to; `refresh()` stores the reply and the only reader today is `daemonAlive`.

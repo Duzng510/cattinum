@@ -115,6 +115,8 @@ The OSD is device-driven, not key-driven (ADR 0003): the card appears because a 
 
 Bar's CPU/RAM cells print `—`. The snapshot answers today carry no telemetry (`docs/ipc-protocol.md`), and a field is added in the PR that produces it, so T016 lands the sampler and the reader together.
 
+The bar's height is not written down anywhere. `bar/Bar.qml` is a `Row`, and a Positioner computes its implicit size from its children plus `padding`, so that number is what `shell.qml`'s `exclusiveZone` reads; assigning `implicitHeight` there would be a read-only error that aborts the entire config load, which `qmllint` does not report. The `positioner size` row scans for it.
+
 How the QML is judged, and where that judge is blind, is in `docs/isolation-and-testing.md`; §7's rule that `qmllint` + `theme check` are the only automatic judges of appearance is unchanged, and looking like the mood board is still **Manual AC**.
 
 ## The bus client (T009)

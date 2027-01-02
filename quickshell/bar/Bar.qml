@@ -15,7 +15,8 @@ Row {
 
     spacing: 12
     padding: 6
-    implicitHeight: Palette.uiFontSize * 2 + padding * 2
+    // implicitHeight stays unwritten: a Positioner computes it from its children plus padding, and
+    // assigning it is a read-only error that aborts the whole config load. qmllint does not see it.
 
     // Workspace names come straight from the compositor socket, which keeps the bar correct while
     // the daemon is still starting. The delegate is written out rather than left implicit so the

@@ -1556,6 +1556,92 @@ qml_implicit_params() { # $@ = files; prints every handler body reading an impli
   awk "$QML_PARAM_AWK" "$@"
 }
 
+# The Positioners (Row/Column/Grid/Flow) compute their implicit size from their children, so Qt marks
+# implicitWidth/implicitHeight read-only on them. Assigning one is not a warning the shell survives: the
+# engine refuses the component, every call site reports "Type X unavailable" and the config never loads.
+# qmllint 6.12.1 reads the same file and stays silent (verified against the live defect the owner hit),
+# so the check cannot be delegated to the linter. Only a clause of the Positioner itself is a problem —
+# a child Item may declare its own implicit size — which is why the owner comes off the brace stack
+# rather than off the line, with strings and comments removed first.
+QML_POSITIONER_AWK='
+function strip(s) { gsub(/"[^"]*"/, "T", s); gsub(/\/\/.*/, "", s); return s }
+function ispositioner(t) {
+  return (t == "Row" || t == "Column" || t == "Grid" || t == "Flow" || t == "Rows" || t == "Columns")
+}
+FNR == 1 { top = 0 }
+{
+  line = strip($0)
+  if (match(line, /^[ \t]*implicit(Width|Height)[ \t]*:/)) {
+    owner = ""
+    for (i = top; i >= 1; i--) if (kind[i] == "object") { owner = name[i]; break }
+    if (ispositioner(owner)) {
+      prop = line
+      sub(/^[ \t]*/, "", prop)
+      sub(/[ \t]*:.*/, "", prop)
+      printf "%s:%d: %s assigned on %s, whose implicit size is read-only\n", FILENAME, FNR, prop, owner
+    }
+  }
+  n = length(line)
+  for (i = 1; i <= n; i++) {
+    ch = substr(line, i, 1)
+    if (ch == "{") {
+      j = i - 1
+      while (j >= 1 && substr(line, j, 1) ~ /[ \t]/) j--
+      if (j >= 1 && substr(line, j, 1) == ":") tok = ""
+      else {
+        k = j
+        while (k >= 1 && substr(line, k, 1) ~ /[A-Za-z0-9_.]/) k--
+        tok = substr(line, k + 1, j - k)
+      }
+      top++
+      if (tok ~ /^[A-Z]/) { kind[top] = "object"; name[top] = tok }
+      else { kind[top] = "block"; name[top] = "" }
+    } else if (ch == "}" && top > 0) top--
+  }
+}
+'
+
+qml_positioner_sizes() { # $@ = files; prints every implicit size assigned on a Positioner
+  awk "$QML_POSITIONER_AWK" "$@"
+}
+
+check_positioner_size_impl() {
+  local root="${1:-.}" d="$OUT/qml-selftest" hits problems=() f
+  mkdir -p "$d" || { printf 'cannot write the QML self-test sandbox\n'; return 1; }
+  # The two positives are the shapes the live defect took; the three negatives are what the scanner must
+  # not grow teeth for, because each of them is legal QML that appears in this shell.
+  printf 'import QtQuick\nRow {\n    spacing: 12\n    padding: 6\n    implicitHeight: 28 + padding * 2\n    Rectangle { width: 10; height: 28 }\n}\n' > "$d/pos-row-height.qml"
+  printf 'import QtQuick\nColumn {\n    implicitWidth: 320\n}\n' > "$d/pos-column-width.qml"
+  printf 'import QtQuick\nItem {\n    implicitHeight: 34\n    Row { spacing: 6 }\n}\n' > "$d/pos-item-ok.qml"
+  printf 'import QtQuick\nRow {\n    Rectangle {\n        implicitHeight: 30\n    }\n}\n' > "$d/pos-child-ok.qml"
+  printf 'import QtQuick\nRow {\n    padding: 6\n    // implicitHeight: 34\n}\n' > "$d/pos-comment-ok.qml"
+
+  for f in pos-row-height pos-column-width; do
+    hits="$(qml_positioner_sizes "$d/$f.qml")"
+    [ -n "$hits" ] || problems+=("the scanner let a read-only size assignment through in $f")
+  done
+  for f in pos-item-ok pos-child-ok pos-comment-ok; do
+    hits="$(qml_positioner_sizes "$d/$f.qml")"
+    [ -z "$hits" ] || problems+=("the scanner flagged $f: $hits")
+  done
+  local files=()
+  while IFS= read -r q; do files+=("$q"); done < <(qml_all_qml "$root")
+  [ ${#files[@]} -gt 0 ] || { printf 'no QML under %s while T008 is open\n' "$root"; return 1; }
+  hits="$(qml_positioner_sizes "${files[@]}")"
+  [ -z "$hits" ] || problems+=("repo QML: $hits")
+
+  if [ ${#problems[@]} -gt 0 ]; then
+    printf '%s\n' "${problems[@]}"
+    return 1
+  fi
+  printf 'positioner size: %d QML files scanned, no implicit size written on a Positioner (self-test flags a Row height and a Column width, passes an Item, a child Rectangle and a comment)\n' "${#files[@]}"
+  return 0
+}
+
+check_positioner_size() {
+  check_positioner_size_impl .
+}
+
 check_osd_sources_impl() {
   local root="${1:-.}" lint types shim f hits problems=() n hex dup primed spawns=()
   lint="$(qml_lint_bin)" || { printf 'no Qt6 qmllint on this host\n'; return 2; }
@@ -2532,6 +2618,7 @@ add_spec "OSD sources" "UI state" "T010" check_ui_state
 
 add_spec "QML parameters + view clauses" "QML parameters" "T008" check_qml_parameters
 add_spec "QML parameters + view clauses" "view clauses" "T008" check_view_clauses
+add_spec "QML parameters + view clauses" "positioner size" "T008" check_positioner_size
 
 add_spec "Screenshot + pidfile" "screenshot" "T017" check_unimplemented
 
@@ -2553,6 +2640,7 @@ break_supported() {
     hyprland-verify-config|"terminal trio"|fonts-vietnamese) return 0 ;;
     "daemon lifecycle"|"launcher handoff"|"IPC client") return 0 ;;
     "OSD sources"|"QML parameters"|"view clauses") return 0 ;;
+    "positioner size") return 0 ;;
     "UI state") return 0 ;;
     "notification claim") return 0 ;;
   esac
@@ -3161,6 +3249,27 @@ break_eval() {
         return 1
       }
       check_view_clauses_impl "$fake"
+      ;;
+    "positioner size")
+      local fake="$OUT/break/qml-positioner-root"
+      rm -rf -- "$fake"
+      mkdir -p "$fake"
+      cp -r quickshell "$fake/quickshell"
+      # The literal line the live session died on, restored into the tree the row reads.
+      sed -i 's#^    padding: 6$#    padding: 6\n    implicitHeight: 28 + padding * 2#' "$fake/quickshell/bar/Bar.qml"
+      grep -qF 'implicitHeight: 28 + padding * 2' "$fake/quickshell/bar/Bar.qml" || {
+        printf 'the fixture did not plant a size assignment on the Positioner\n'
+        return 1
+      }
+      out="$(check_positioner_size_impl "$fake" 2>&1)"
+      rc=$?
+      [ "$rc" -ne 0 ] || { printf 'the row stayed green with the read-only assignment planted\n'; return 0; }
+      printf '%s\n' "$out" | grep -qF 'whose implicit size is read-only' || {
+        printf 'the guard named positioner-size never fired, only: %s\n' "$(printf '%s' "$out" | head -2 | tr '\n' ';' | sed 's/;$//')"
+        return 0
+      }
+      printf 'positioner-size guard -> %s\n' "$(printf '%s' "$out" | head -1)"
+      return 1
       ;;
     "render byte-stable")
       local a="$OUT/break/render-a" b="$OUT/break/render-b"
