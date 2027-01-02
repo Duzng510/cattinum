@@ -15,7 +15,8 @@ Row {
 
     spacing: 12
     padding: 6
-    implicitHeight: Palette.uiFontSize * 2 + padding * 2
+    // implicitHeight stays unwritten: a Positioner computes it from its children plus padding, and
+    // assigning it is a read-only error that aborts the whole config load. qmllint does not see it.
 
     // Workspace names come straight from the compositor socket, which keeps the bar correct while
     // the daemon is still starting. The delegate is written out rather than left implicit so the
@@ -29,17 +30,17 @@ Row {
             required property var modelData
 
             radius: 4
-            color: pill.modelData.focused ? Palette.accent : Palette.surface
-            height: Palette.uiFontSize * 2
+            color: pill.modelData.focused ? CatPalette.accent : CatPalette.surface
+            height: CatPalette.uiFontSize * 2
             width: label.implicitWidth + 12
 
             Text {
                 id: label
                 anchors.centerIn: parent
                 text: pill.modelData.name
-                color: pill.modelData.focused ? Palette.base : Palette.text_dim
-                font.family: Palette.uiFont
-                font.pointSize: Palette.uiFontSize
+                color: pill.modelData.focused ? CatPalette.base : CatPalette.text_dim
+                font.family: CatPalette.uiFont
+                font.pointSize: CatPalette.uiFontSize
             }
 
             MouseArea {
@@ -51,23 +52,23 @@ Row {
 
     Text {
         text: "CPU " + root.telemetryValue() + "  RAM " + root.telemetryValue()
-        color: Palette.text_dim
-        font.family: Palette.monoFont
-        font.pointSize: Palette.monoFontSize
+        color: CatPalette.text_dim
+        font.family: CatPalette.monoFont
+        font.pointSize: CatPalette.monoFontSize
     }
 
     Text {
         text: CoreClient.daemonAlive ? "core" : "core --"
-        color: CoreClient.daemonAlive ? Palette.green : Palette.overlay
-        font.family: Palette.monoFont
-        font.pointSize: Palette.monoFontSize
+        color: CoreClient.daemonAlive ? CatPalette.green : CatPalette.overlay
+        font.family: CatPalette.monoFont
+        font.pointSize: CatPalette.monoFontSize
     }
 
     Text {
         text: Qt.formatDateTime(clock.date, "HH:mm")
-        color: Palette.text
-        font.family: Palette.monoFont
-        font.pointSize: Palette.monoFontSize
+        color: CatPalette.text
+        font.family: CatPalette.monoFont
+        font.pointSize: CatPalette.monoFontSize
     }
 
     SystemClock {

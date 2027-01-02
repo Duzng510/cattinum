@@ -1556,8 +1556,243 @@ qml_implicit_params() { # $@ = files; prints every handler body reading an impli
   awk "$QML_PARAM_AWK" "$@"
 }
 
+# The Positioners (Row/Column/Grid/Flow) compute their implicit size from their children, so Qt marks
+# implicitWidth/implicitHeight read-only on them. Assigning one is not a warning the shell survives: the
+# engine refuses the component, every call site reports "Type X unavailable" and the config never loads.
+# qmllint 6.12.1 reads the same file and stays silent (verified against the live defect the owner hit),
+# so the check cannot be delegated to the linter. Only a clause of the Positioner itself is a problem —
+# a child Item may declare its own implicit size — which is why the owner comes off the brace stack
+# rather than off the line, with strings and comments removed first.
+QML_POSITIONER_AWK='
+function strip(s) { gsub(/"[^"]*"/, "T", s); gsub(/\/\/.*/, "", s); return s }
+function ispositioner(t) {
+  return (t == "Row" || t == "Column" || t == "Grid" || t == "Flow" || t == "Rows" || t == "Columns")
+}
+FNR == 1 { top = 0 }
+{
+  line = strip($0)
+  if (match(line, /^[ \t]*implicit(Width|Height)[ \t]*:/)) {
+    owner = ""
+    for (i = top; i >= 1; i--) if (kind[i] == "object") { owner = name[i]; break }
+    if (ispositioner(owner)) {
+      prop = line
+      sub(/^[ \t]*/, "", prop)
+      sub(/[ \t]*:.*/, "", prop)
+      printf "%s:%d: %s assigned on %s, whose implicit size is read-only\n", FILENAME, FNR, prop, owner
+    }
+  }
+  n = length(line)
+  for (i = 1; i <= n; i++) {
+    ch = substr(line, i, 1)
+    if (ch == "{") {
+      j = i - 1
+      while (j >= 1 && substr(line, j, 1) ~ /[ \t]/) j--
+      if (j >= 1 && substr(line, j, 1) == ":") tok = ""
+      else {
+        k = j
+        while (k >= 1 && substr(line, k, 1) ~ /[A-Za-z0-9_.]/) k--
+        tok = substr(line, k + 1, j - k)
+      }
+      top++
+      if (tok ~ /^[A-Z]/) { kind[top] = "object"; name[top] = tok }
+      else { kind[top] = "block"; name[top] = "" }
+    } else if (ch == "}" && top > 0) top--
+  }
+}
+'
+
+qml_positioner_sizes() { # $@ = files; prints every implicit size assigned on a Positioner
+  awk "$QML_POSITIONER_AWK" "$@"
+}
+
+check_positioner_size_impl() {
+  local root="${1:-.}" d="$OUT/qml-selftest" hits problems=() f
+  mkdir -p "$d" || { printf 'cannot write the QML self-test sandbox\n'; return 1; }
+  # The two positives are the shapes the live defect took; the three negatives are what the scanner must
+  # not grow teeth for, because each of them is legal QML that appears in this shell.
+  printf 'import QtQuick\nRow {\n    spacing: 12\n    padding: 6\n    implicitHeight: 28 + padding * 2\n    Rectangle { width: 10; height: 28 }\n}\n' > "$d/pos-row-height.qml"
+  printf 'import QtQuick\nColumn {\n    implicitWidth: 320\n}\n' > "$d/pos-column-width.qml"
+  printf 'import QtQuick\nItem {\n    implicitHeight: 34\n    Row { spacing: 6 }\n}\n' > "$d/pos-item-ok.qml"
+  printf 'import QtQuick\nRow {\n    Rectangle {\n        implicitHeight: 30\n    }\n}\n' > "$d/pos-child-ok.qml"
+  printf 'import QtQuick\nRow {\n    padding: 6\n    // implicitHeight: 34\n}\n' > "$d/pos-comment-ok.qml"
+
+  for f in pos-row-height pos-column-width; do
+    hits="$(qml_positioner_sizes "$d/$f.qml")"
+    [ -n "$hits" ] || problems+=("the scanner let a read-only size assignment through in $f")
+  done
+  for f in pos-item-ok pos-child-ok pos-comment-ok; do
+    hits="$(qml_positioner_sizes "$d/$f.qml")"
+    [ -z "$hits" ] || problems+=("the scanner flagged $f: $hits")
+  done
+  local files=()
+  while IFS= read -r q; do files+=("$q"); done < <(qml_all_qml "$root")
+  [ ${#files[@]} -gt 0 ] || { printf 'no QML under %s while T008 is open\n' "$root"; return 1; }
+  hits="$(qml_positioner_sizes "${files[@]}")"
+  [ -z "$hits" ] || problems+=("repo QML: $hits")
+
+  if [ ${#problems[@]} -gt 0 ]; then
+    printf '%s\n' "${problems[@]}"
+    return 1
+  fi
+  printf 'positioner size: %d QML files scanned, no implicit size written on a Positioner (self-test flags a Row height and a Column width, passes an Item, a child Rectangle and a comment)\n' "${#files[@]}"
+  return 0
+}
+
+check_positioner_size() {
+  check_positioner_size_impl .
+}
+
+# ---- the singleton names the shell declares, against the names QtQuick already owns ----
+
+# `import QtQuick` exports a type named `Palette` (`QQuickPalette`, registered inside libQt6Quick, which is
+# why it appears in no installed `.qmltypes` to grep). The ambient name wins over a singleton of the same
+# name declared by a directory the file imports, and reversing the two import lines does not change the
+# winner (measured on this host against the shipped `theme/qmldir`). The symptom is not an error: the
+# component mounts, every member read comes back `undefined`, and the widget renders with library defaults
+# while the only evidence is a runtime warning per assignment site. No static scan can see a name the
+# runtime owns, so the row asks the runtime: a name declared by a shell `qmldir` must read as `undefined`
+# under a probe that imports QtQuick and nothing from this repo.
+qml_probe_bin() {
+  local c
+  for c in /usr/lib/qt6/bin/qmltestrunner "$(command -v qmltestrunner 2>/dev/null)"; do
+    [ -n "$c" ] && [ -x "$c" ] || continue
+    printf '%s' "$c"
+    return 0
+  done
+  return 1
+}
+
+check_singleton_names_impl() {
+  local root="${1:-.}" runner dir probe out payload n name seen rc sep problems=() names=()
+  runner="$(qml_probe_bin)" || { printf 'no Qt6 qmltestrunner on this host\n'; return 2; }
+  while IFS= read -r n; do
+    [ -n "$n" ] && names+=("$n")
+  done < <(grep -h '^singleton ' "$root"/quickshell/*/qmldir 2>/dev/null \
+    | awk '$1 == "singleton" && $2 ~ /^[A-Za-z_][A-Za-z0-9_]*$/ { print $2 }' | sort -u)
+  [ ${#names[@]} -gt 0 ] || { printf 'no singleton declared in %s/quickshell/*/qmldir while T008 is open\n' "$root"; return 1; }
+
+  dir="$OUT/qml-singleton"
+  rm -rf -- "$dir"
+  mkdir -p "$dir" || { printf 'cannot write the singleton-name sandbox\n'; return 1; }
+  probe="$dir/probe.qml"
+  {
+    printf 'import QtQuick\nimport QtTest\n\nTestCase {\n    name: "SingletonNames"\n\n'
+    printf '    function test_probe() {\n        var names = ['
+    sep=""
+    for n in "${names[@]}" Qt; do
+      printf '%s"%s"' "$sep" "$n"
+      sep=","
+    done
+    printf '];\n        for (var i = 0; i < names.length; i++)\n'
+    printf '            console.log("QMLNAME " + names[i] + " " + eval("typeof " + names[i]));\n    }\n}\n'
+  } > "$probe" || { printf 'cannot write the QtQuick probe\n'; return 1; }
+
+  # env -i: the verdict must come from the installed Qt6 table, not from a QML import path this session
+  # happens to carry. offscreen because a runner that needs a display is a runner this gate cannot start.
+  out="$(env -i PATH="$PATH" HOME="$HOME" QT_QPA_PLATFORM=offscreen "$runner" -input "$probe" 2>&1)"
+  rc=$?
+  rm -rf -- "$dir"
+
+  [ "$rc" -eq 0 ] || { printf 'the QtQuick runner exited %d\n' "$rc"; return 1; }
+  printf '%s\n' "$out" | grep -q 'Using QtTest library 6\.' || {
+    printf 'no Qt6 test runner behind %s\n' "$runner"
+    return 2
+  }
+  # QtTest prefixes every console line with its own record (`QDEBUG : runner::Suite::fn() qml: `), so the
+  # payload is taken by shape rather than by field position.
+  payload="$(printf '%s\n' "$out" | grep -a -o 'QMLNAME [A-Za-z_][A-Za-z0-9_]* [a-z]*' || true)"
+  # The control is what keeps the row from passing on an empty answer: the probe must have evaluated and
+  # must be able to report a name as taken.
+  printf '%s\n' "$payload" | grep -qx 'QMLNAME Qt object' || {
+    printf 'the QtQuick probe printed no verdict\n'
+    return 1
+  }
+
+  for name in "${names[@]}"; do
+    seen="$(printf '%s\n' "$payload" | awk -v want="$name" '$2 == want { print $3 }' | head -1)"
+    if [ -z "$seen" ]; then
+      problems+=("$name: the probe printed no line for it")
+    elif [ "$seen" != "undefined" ]; then
+      problems+=("$name is exported by QtQuick (typeof $name = $seen), so the shell cannot use it as a singleton name")
+    fi
+  done
+  if [ ${#problems[@]} -gt 0 ]; then
+    printf '%s\n' "${problems[@]}"
+    return 1
+  fi
+  printf 'singleton names: %d qmldir singleton name(s) read as undefined under a bare QtQuick import (Qt control reads object, runner is Qt6, no repo import in the probe)\n' "${#names[@]}"
+  return 0
+}
+
+check_singleton_names() {
+  check_singleton_names_impl .
+}
+
+# ---- the geometry a layer surface is actually given: the anchors form and the window's own size ----
+#
+# `anchors` on a QuickShell window is a value type of four bools (quickshell-window.qmltypes declares
+# left/right/top/bottom), so `anchors: ["top", "left", "right"]` assigns nothing: the surface stays
+# unanchored and the compositor centres it. Both faults are invisible to qmllint — a JS list is not
+# type-checked against a value type, and a clause that was never written is not a wrong clause — and
+# both were measured on a live session: the bar arrived as a 100x100 surface at the centre of the screen
+# with the pills clipped at its edge. The row reads the window bodies themselves, so it needs no Qt
+# binary and runs on CI. Only clauses at the window's own level count; a card inside the window is
+# allowed to set its height. Nested window declarations are not graded (none exist in this tree).
+QML_WINDOW_AWK='
+function strip(s) { gsub(/"[^"]*"/, "S", s); gsub(/\/\/.*/, "", s); return s }
+FNR == 1 { win = ""; depth = 0 }
+{
+  line = strip($0)
+  if (line ~ /anchors[ \t]*:[ \t]*\[/)
+    printf "%s:%d: anchors written as a list, which anchors nothing (the type is four bools: anchors.top: true)\n", FILENAME, FNR
+  opn = gsub(/\{/, "{", line); clos = gsub(/\}/, "}", line)
+  if (win == "") {
+    if (line ~ /^[ \t]*(PanelWindow|FloatingWindow)[ \t]*\{/) {
+      win = line
+      sub(/^[ \t]*/, "", win); sub(/[ \t]*\{.*/, "", win)
+      windline = FNR; startdepth = depth; has_w = 0; has_h = 0; badsize = ""
+    }
+  } else {
+    if (depth == startdepth + 1) {
+      if (line ~ /^[ \t]*implicitWidth[ \t]*:/) has_w = 1
+      if (line ~ /^[ \t]*implicitHeight[ \t]*:/) has_h = 1
+      if (line ~ /^[ \t]*width[ \t]*:/) badsize = (badsize == "" ? "width" : badsize ", width")
+      if (line ~ /^[ \t]*height[ \t]*:/) badsize = (badsize == "" ? "height" : badsize ", height")
+    }
+    if (depth + opn - clos <= startdepth) {
+      if (!has_w) printf "%s:%d: %s declares no implicitWidth, so the surface keeps the 100x100 default\n", FILENAME, windline, win
+      if (!has_h) printf "%s:%d: %s declares no implicitHeight, so the surface keeps the 100x100 default\n", FILENAME, windline, win
+      if (badsize != "") printf "%s:%d: %s sets %s directly; QuickShell sizes a window from its implicit size\n", FILENAME, windline, win, badsize
+      win = ""
+    }
+  }
+  depth += opn - clos
+}
+END { if (win != "") printf "%s:%d: the %s block never closed, so its size clauses were not read\n", FILENAME, windline, win }
+'
+
+check_window_geometry_impl() {
+  local root="${1:-.}" hits nwin
+  local files=()
+  while IFS= read -r f; do files+=("$f"); done < <(qml_all_qml "$root")
+  [ ${#files[@]} -gt 0 ] || { printf 'no QML under %s while T008 is open\n' "$root"; return 1; }
+  nwin="$(grep -hE '^[[:space:]]*(PanelWindow|FloatingWindow)[[:space:]]*\{' "${files[@]}" 2>/dev/null | wc -l)"
+  [ "$nwin" -gt 0 ] || { printf 'no window object declared under %s/quickshell while T008 is open\n' "$root"; return 1; }
+  hits="$(awk "$QML_WINDOW_AWK" "${files[@]}" 2>&1)"
+  if [ -n "$hits" ]; then
+    printf '%s\n' "$hits"
+    return 1
+  fi
+  printf 'window geometry: %d QML file(s) and %d window object(s), every window naming implicitWidth and implicitHeight at its own level, no anchors list, no direct window size\n' "${#files[@]}" "$nwin"
+  return 0
+}
+
+check_window_geometry() {
+  check_window_geometry_impl .
+}
+
 check_osd_sources_impl() {
-  local root="${1:-.}" lint types shim f hits problems=() n hex dup primed
+  local root="${1:-.}" lint types shim f hits problems=() n hex dup primed spawns=()
   lint="$(qml_lint_bin)" || { printf 'no Qt6 qmllint on this host\n'; return 2; }
   types="$(dirname "$(dirname "$(readlink -f "$lint")")")/qml"
   [ -f "$types/Quickshell/quickshell-core.qmltypes" ] || { printf 'QuickShell installed type info absent\n'; return 2; }
@@ -1605,7 +1840,18 @@ check_osd_sources_impl() {
 
   # The shell spawns nothing: the helpers that need a missing binary are Hyprland binds and stay silent
   # there (§6), so a Process here would be a key route through the shell plus a subprocess per event.
-  n="$(grep -rlE 'Process[[:space:]]*\{' "${hw[@]}" 2>/dev/null | wc -l)"
+  # One file is excepted by name, on the owner's ruling: §214 makes the notification server ask the
+  # session bus who holds the name before that server may exist, and QuickShell gives QML no way to read
+  # a D-Bus reply without a process. The exception is one path wide — `spawn-outside-exempt` plants a
+  # Process in a file that is not it, and the row has to say so.
+  local spawns=()
+  for f in "${hw[@]}"; do
+    case "$f" in
+      */notifications/Notifications.qml) continue ;;
+    esac
+    spawns+=("$f")
+  done
+  n="$(grep -rlE 'Process[[:space:]]*\{' "${spawns[@]}" 2>/dev/null | wc -l)"
   [ "$n" -eq 0 ] || problems+=("the shell spawns a process in $n file(s)")
   n="$(grep -rlE 'repeat:[[:space:]]*true' "${hw[@]}" 2>/dev/null | wc -l)"
   [ "$n" -eq 0 ] || problems+=("a repeating timer (periodic wake-up in QML, §5) in $n file(s)")
@@ -1622,7 +1868,7 @@ check_osd_sources_impl() {
     printf '%s\n' "${problems[@]}"
     return 1
   fi
-  printf 'osd sources: %d QML files clean under qmllint, Pipewire sink+source and both backlight attributes watched, baseline guard before the card call site in Osd.qml, no shell subprocess, no repeating timer, no inline colour\n' "${#files[@]}"
+  printf 'osd sources: %d QML files clean under qmllint, Pipewire sink+source and both backlight attributes watched, baseline guard before the card call site in Osd.qml, no shell subprocess outside the one named exception, no repeating timer, no inline colour\n' "${#files[@]}"
   return 0
 }
 
@@ -2210,6 +2456,270 @@ check_ui_state() {
   check_ui_state_impl .
 }
 
+# ---- T011: the notification guard, measured against a bus of its own ----
+
+NC_QML="quickshell/notifications/Notifications.qml"
+NC_DOC="docs/tasks/T011-notifications.md"
+
+nc_code() { # $1 = file; the file without line comments, so no law grades prose
+  sed 's://.*::' "$1"
+}
+
+nc_iface() { # $1 = file; the name the guard asks about, read out of its own declaration
+  nc_code "$1" | grep -m1 -oE 'iface:[[:space:]]*"[^"]+"' | sed -E 's/.*"(.*)"/\1/'
+}
+
+nc_argv() { # $1 = file; the argv the probe runs, one token per line
+  nc_code "$1" | tr '\n' ' ' \
+    | grep -oE 'command:[[:space:]]*\[[^]]*\]' | head -1 \
+    | sed -e 's/^command:[[:space:]]*\[//' -e 's/\][[:space:]]*$//' -e 's/"//g' \
+    | tr ',' '\n' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' | grep -v '^$'
+}
+
+nc_line() { # $1 = file, $2 = ERE; the first line number that matches
+  grep -nE -- "$2" "$1" 2>/dev/null | head -1 | cut -d: -f1
+}
+
+# The mirror of the comparison the file performs: busctl answers an `as` reply as space-separated quoted
+# tokens, so an owner is a whole token and nothing else. `--break` plants the substring form and the
+# whole-token form, which is what keeps this mirror and the file from drifting apart quietly.
+nc_holds() { # $1 = reply, $2 = name
+  printf '%s\n' "$1" | tr ' \t' '\n\n' | grep -qxF -- "\"$2\""
+}
+
+# One private session bus, one answer per question, and the bus socket inside the sandbox so nothing here
+# can reach the session this shell runs in. $3 = the stub directory that goes first on PATH ("-" for the
+# real busctl), $4 = the reply file the stub prints; the environment is built here because `env -i` would
+# otherwise wipe the two variables the stub reads.
+nc_ask() { # $1 = sandbox, $2 = address, $3 = stub bin dir or "-", $4 = stub reply or "-", $5.. = argv
+  local sb="$1" addr="$2" stub="$3" reply="$4" path="$PATH"
+  shift 4
+  [ "$stub" = "-" ] || path="$stub:$PATH"
+  if [ "$reply" = "-" ]; then
+    env -i PATH="$path" HOME="$sb" XDG_RUNTIME_DIR="$sb" DBUS_SESSION_BUS_ADDRESS="$addr" \
+      timeout 20 "$@" 2>"$sb/stderr.log"
+  else
+    env -i PATH="$path" HOME="$sb" XDG_RUNTIME_DIR="$sb" DBUS_SESSION_BUS_ADDRESS="$addr" \
+      NC_ASKLOG="$sb/ask.log" NC_REPLY="$reply" timeout 20 "$@" 2>>"$sb/stderr.log"
+  fi
+}
+
+check_notification_claim_impl() {
+  local root="${1:-.}"
+  local qml="$root/$NC_QML" doc="$root/$NC_DOC"
+  local problems=() iface argv av=() first tok substring forced n
+
+  [ -f "$qml" ] || { printf 'quickshell/notifications/Notifications.qml is missing while T011 is open\n'; return 1; }
+
+  # §245's first clause: the interface name has to be in the file where the guard uses it.
+  iface="$(nc_iface "$qml")"
+  [ -n "$iface" ] \
+    || problems+=("$NC_QML declares no 'iface' string literal, so §245's greppable interface name is not there to grep")
+  if [ -n "$iface" ]; then
+    n="$(nc_code "$qml" | grep -cF -- "\"$iface\"")"
+    [ "$n" -eq 1 ] \
+      || problems+=("$iface is written as a literal $n times, expected 1: the ask, the decision and the log must read one name")
+  fi
+
+  # §245's second clause: the same name is recorded in the task doc that closes the row.
+  [ -f "$doc" ] || problems+=("$NC_DOC is missing, so the interface the shell claims is recorded nowhere")
+  if [ -n "$iface" ] && [ -f "$doc" ]; then
+    grep -qF -- "$iface" "$doc" \
+      || problems+=("$NC_DOC does not name $iface, which §245 asks the task doc to record")
+  fi
+
+  # The ask: §214 makes the shell ask ListNames before it may own anything, and it asks by name so the
+  # session's PATH decides which busctl ran (the same law §214 pins the autostart registrations to).
+  argv="$(nc_argv "$qml")"
+  [ -n "$argv" ] || problems+=("no command list found in $NC_QML, so there is no ask to run in the sandbox")
+  first="$(printf '%s\n' "$argv" | head -1)"
+  if [ -n "$first" ]; then
+    case "$first" in
+      */*) problems+=("the bus ask names a path ($first) instead of a binary the session resolves") ;;
+    esac
+    [ "$first" = "busctl" ] \
+      || problems+=("the bus ask runs '$first' rather than the busctl whose reply shape this row measures")
+  fi
+  for tok in 'org.freedesktop.DBus' '/org/freedesktop/DBus' 'ListNames'; do
+    printf '%s\n' "$argv" | grep -qxF -- "$tok" \
+      || problems+=("the ask does not carry $tok, so it is not the question §214 names")
+  done
+  forced=""
+  for tok in RequestName ReleaseName StartServiceByName ReplaceExisting --replace allow-replacement; do
+    printf '%s\n' "$argv" | grep -qxF -- "$tok" && forced="$forced $tok"
+  done
+  [ -z "$forced" ] || problems+=("the ask also carries a name-ownership argument:$(printf '%s' "$forced")")
+  grep -qF 'RequestName' "$qml" \
+    && problems+=("$NC_QML calls RequestName itself, so the shell claims the name instead of leaving that to the server object")
+
+  # The matcher: whole tokens only. A substring test would make the shell yield to
+  # org.freedesktop.Notifications.Debug, and a bare equality never matches a quoted reply at all.
+  local matcher quote_rule
+  matcher="$(nc_code "$qml" | tr -d '[:space:]')"
+  substring=""
+  for tok in 'indexOf(' 'includes(' 'search(' 'match(' 'startsWith('; do
+    printf '%s' "$matcher" | grep -qF -- "$tok" && substring="$substring $tok"
+  done
+  [ -z "$substring" ] || problems+=("the guard matches the reply by substring:$(printf '%s' "$substring")")
+  # The comparison value the file builds is `'"' + name + '"'` with the whitespace removed, which is the
+  # only form a busctl `as` reply can match: the tokens it prints carry the quote characters.
+  quote_rule="='\"'+name+'\"'"
+  printf '%s' "$matcher" | grep -qF -- "$quote_rule" \
+    || problems+=("the guard does not compare a reply token against the interface name wrapped in the quote characters busctl prints")
+
+  # The order that makes the deferral real: ask, read the answer, and only then let the server exist.
+  local asked taken claim logged ret ctor comp loader
+  asked="$(nc_line "$qml" 'root\.asked = true')"
+  taken="$(nc_line "$qml" 'root\.ownerTaken = true')"
+  claim="$(nc_line "$qml" 'root\.mayClaim = true')"
+  ctor="$(nc_line "$qml" 'NotificationServer[[:space:]]*\{')"
+  for tok in "the ask-answered flag being set:$asked" "the deferral being recorded:$taken" \
+    "the claim being permitted:$claim" "one NotificationServer construction:$ctor"; do
+    [ -n "${tok#*:}" ] || problems+=("${tok%%:*} is absent from $NC_QML, so the ordering law measures nothing")
+  done
+  if [ -n "$asked" ] && [ -n "$taken" ] && [ -n "$claim" ]; then
+    [ "$asked" -lt "$taken" ] \
+      || problems+=("$NC_QML permits the claim before it records that the ask answered, so a name that is taken would still be claimed")
+    [ "$taken" -lt "$claim" ] \
+      || problems+=("$NC_QML permits the claim before it tests the answer, so the ask decides nothing")
+    logged="$(nc_line "$qml" 'console\.[a-z]+')"
+    ret="$(nc_line "$qml" '^[[:space:]]*return;')"
+    [ -n "$logged" ] || problems+=("deferring leaves no log line, which §214 asks for next to the yield")
+    if [ -n "$logged" ] && [ -n "$ret" ]; then
+      { [ "$taken" -lt "$logged" ] && [ "$logged" -lt "$ret" ]; } \
+        || problems+=("the log line is not inside the branch that yields to the existing owner")
+    fi
+    if [ -n "$ret" ]; then
+      [ "$ret" -lt "$claim" ] \
+        || problems+=("the branch that yields does not return before the claim is permitted")
+    fi
+  fi
+  grep -qE 'active:[[:space:]]*root\.mayClaim' "$qml" \
+    || problems+=("the server's loader is not gated on the flag the ask sets, so the guard decides nothing at runtime")
+  n="$(nc_code "$qml" | grep -cE 'NotificationServer[[:space:]]*\{')"
+  [ "$n" -eq 1 ] || problems+=("$n NotificationServer constructions, expected exactly 1")
+  comp="$(nc_line "$qml" '^[[:space:]]*Component[[:space:]]*\{')"
+  if [ -n "$ctor" ]; then
+    { [ -n "$comp" ] && [ "$comp" -lt "$ctor" ]; } \
+      || problems+=("NotificationServer is constructed outside the deferred Component, so it is built at config load whatever the bus answers")
+  fi
+
+  # A periodic re-ask would be the wake-up §5 bans, and it would also make the deferral a coin flip.
+  grep -qE 'repeat:[[:space:]]*true' "$qml" \
+    && problems+=("$NC_QML re-asks on a repeating timer")
+  grep -qE '^[[:space:]]*Timer[[:space:]]*\{' "$qml" \
+    && problems+=("$NC_QML keeps a Timer, so the answer it acts on is not the one the bus gave")
+
+  local daemon
+  daemon="$(command -v dbus-daemon 2>/dev/null)" \
+    || { problems+=("dbus-daemon is missing, and §200's optional-tool list has no row naming it, so this is a FAIL rather than a SKIP"); printf '%s\n' "${problems[@]}"; return 1; }
+  command -v busctl >/dev/null 2>&1 \
+    || { problems+=("busctl is missing, and §200's optional-tool list has no row naming it, so this is a FAIL rather than a SKIP"); printf '%s\n' "${problems[@]}"; return 1; }
+
+  [ ${#problems[@]} -eq 0 ] || { printf '%s\n' "${problems[@]}"; return 1; }
+
+  # ---- the live half: a session bus this row owns, in a directory of its own ----
+  local sb="$OUT/notification-claim" addr dbpid rc=0 free claimreply held decoy tries
+  rm -rf -- "$sb"
+  mkdir -p "$sb/tmp" "$sb/bin" || { printf 'cannot build the bus sandbox under tools/out\n'; return 1; }
+  addr="unix:path=$sb/bus"
+  dbpid="$("$daemon" --session --address="$addr" --fork --print-pid 2>"$sb/daemon.err" | tail -1)"
+  if [ -z "$dbpid" ]; then
+    printf 'the private bus did not start: %s\n' "$(head -c 200 "$sb/daemon.err" | tr '\n' ' ')"
+    rm -rf -- "$sb"
+    return 1
+  fi
+  tries=0
+  while [ "$tries" -lt 50 ] && [ ! -S "$sb/bus" ]; do
+    tries=$((tries + 1))
+    sleep 0.1
+  done
+  if [ ! -S "$sb/bus" ]; then
+    printf 'the private bus never listened on %s\n' "$sb/bus"
+    kill "$dbpid" 2>/dev/null
+    rm -rf -- "$sb"
+    return 1
+  fi
+
+  mapfile -t av < <(printf '%s\n' "$argv")
+  # The file's own argv, against a bus nobody has claimed. `org.freedesktop.DBus` is the positive
+  # control: it is a name the bus genuinely owns right now, so the quoted-token shape the guard tests
+  # for is the shape a real reply actually has, not one this row invented.
+  free="$(nc_ask "$sb" "$addr" - - "${av[@]}")"
+  [ -n "$free" ] || { printf 'the private bus gave no answer to the ask the file runs (%s)\n' "$(head -c 160 "$sb/stderr.log" | tr '\n' ' ')"; rc=1; }
+  if [ "$rc" -eq 0 ]; then
+    nc_holds "$free" 'org.freedesktop.DBus' \
+      || { printf 'the reply from a real bus does not carry an owned name as a quoted token, so the guard tests a shape that does not exist\n'; rc=1; }
+  fi
+  if [ "$rc" -eq 0 ]; then
+    nc_holds "$free" "$iface" \
+      && { printf 'a fresh private bus already reports %s as owned, so the row cannot measure the claim path\n' "$iface"; rc=1; }
+  fi
+  # And the name really was free: requesting it the way a server would reports primary ownership.
+  if [ "$rc" -eq 0 ]; then
+    claimreply="$(nc_ask "$sb" "$addr" - - busctl --user --no-pager call org.freedesktop.DBus \
+      /org/freedesktop/DBus org.freedesktop.DBus RequestName su "$iface" 0)"
+    [ "$claimreply" = "u 1" ] \
+      || { printf 'the private bus answered RequestName with "%s" instead of "u 1", so the claim path is not what the guard opens\n' "$claimreply"; rc=1; }
+    # Measured, and the reason the taken half needs a stub: the requester drops the name as it exits, so
+    # no closed tool can be seen holding it. The row states that instead of pretending otherwise.
+    held="$(nc_ask "$sb" "$addr" - - "${av[@]}")"
+    nc_holds "$held" "$iface" \
+      && { printf 'the private bus still reports %s as owned after the requester exited, so the stub is not what this row measures\n' "$iface"; rc=1; }
+  fi
+
+  # The other half of the branch: the same argv, the same reply shape, this time with the name held.
+  # A stub busctl first on PATH supplies the ownership fact no closed tool can hold open long enough
+  # to be seen (measured: busctl, gdbus and dbus-send all release the name as they exit).
+  local stubreply taken_reply decoy_reply logged_ask
+  if [ "$rc" -eq 0 ]; then
+    printf '%s\n' '#!/bin/sh' 'printf "%s " "$@" >> "$NC_ASKLOG"' 'printf "\n" >> "$NC_ASKLOG"' 'cat "$NC_REPLY"' > "$sb/bin/busctl"
+    chmod +x "$sb/bin/busctl"
+    taken_reply="$(printf '%s ' "$free" | tr '\n' ' ')"
+    taken_reply="$taken_reply \"$iface\""
+    decoy_reply="$(printf '%s ' "$free" | tr '\n' ' ')"
+    decoy_reply="$decoy_reply \"$iface.Echo\""
+    printf '%s\n' "$taken_reply" > "$sb/taken.txt"
+    : >"$sb/ask.log"
+    stubreply="$(nc_ask "$sb" "$addr" "$sb/bin" "$sb/taken.txt" "${av[@]}")"
+    logged_ask="$(head -1 "$sb/ask.log")"
+    [ -n "$logged_ask" ] || { printf 'the stub busctl never ran, so the file argv is not what the guard would execute\n'; rc=1; }
+    # argv[0] is the program, so the stub sees the rest. Comparing them is what proves the tokens the file
+    # declares are the tokens a process actually received, rather than a command this row typed by hand.
+    [ "$logged_ask" = "$(printf '%s\n' "$argv" | tail -n +2 | tr '\n' ' ')" ] \
+      || { printf 'the ask that reached the bus was "%s", not the argv %s declares\n' "$logged_ask" "$NC_QML"; rc=1; }
+    [ "$stubreply" = "$taken_reply" ] \
+      || { printf 'the stub answer came back altered, so the taken branch was not measured\n'; rc=1; }
+    nc_holds "$stubreply" "$iface" \
+      || { printf 'the token rule does not report an owned name in the reply shape a real bus gives, so the taken branch is unreachable\n'; rc=1; }
+    printf '%s\n' "$decoy_reply" > "$sb/decoy.txt"
+    decoy="$(nc_ask "$sb" "$addr" "$sb/bin" "$sb/decoy.txt" "${av[@]}")"
+    nc_holds "$decoy" "$iface" \
+      && { printf 'the token rule matches %s.Echo, so the shell would yield to a name that is not its interface\n' "$iface"; rc=1; }
+  fi
+
+  kill "$dbpid" 2>/dev/null
+  tries=0
+  while [ "$tries" -lt 30 ] && kill -0 "$dbpid" 2>/dev/null; do
+    tries=$((tries + 1))
+    sleep 0.1
+  done
+  if kill -0 "$dbpid" 2>/dev/null; then
+    printf 'the private bus is still running after the row finished\n'
+    rc=1
+  fi
+  rm -rf -- "$sb"
+  [ "$rc" -eq 0 ] || return 1
+
+  printf 'notification claim: %s named once in %s and recorded in %s; the ask is a busctl ListNames on org.freedesktop.DBus by name with no ownership argument and no RequestName in the file; a private session bus owned by this row answered that argv with an owned token and without the interface, and RequestName returned primary owner; through a stub busctl the same argv returned the real reply shape with the name held, which the token rule reports as taken and ignores as %s.Echo; the server is constructed once inside a deferred Component, the loader opens it only after the ask answered, the yield logs and returns before the claim, and no bus process is left\n' \
+    "$iface" "$NC_QML" "$NC_DOC" "$iface"
+  return 0
+}
+
+check_notification_claim() {
+  check_notification_claim_impl .
+}
+
 # ---- spec table ----
 
 SPEC_GROUP=()
@@ -2257,11 +2767,14 @@ add_spec "OSD sources" "UI state" "T010" check_ui_state
 
 add_spec "QML parameters + view clauses" "QML parameters" "T008" check_qml_parameters
 add_spec "QML parameters + view clauses" "view clauses" "T008" check_view_clauses
+add_spec "QML parameters + view clauses" "positioner size" "T008" check_positioner_size
+add_spec "QML parameters + view clauses" "singleton names" "T008" check_singleton_names
+add_spec "QML parameters + view clauses" "window geometry" "T008" check_window_geometry
 
 add_spec "Screenshot + pidfile" "screenshot" "T017" check_unimplemented
 
 add_spec "Autostart parity" "autostart" "T018" check_unimplemented
-add_spec "Autostart parity" "notification claim" "T011" check_unimplemented
+add_spec "Autostart parity" "notification claim" "T011" check_notification_claim
 
 add_spec "Bootstrap + session entry" "bootstrap" "T012" check_unimplemented
 add_spec "Bootstrap + session entry" "session entry" "T021" check_unimplemented
@@ -2278,7 +2791,11 @@ break_supported() {
     hyprland-verify-config|"terminal trio"|fonts-vietnamese) return 0 ;;
     "daemon lifecycle"|"launcher handoff"|"IPC client") return 0 ;;
     "OSD sources"|"QML parameters"|"view clauses") return 0 ;;
+    "positioner size") return 0 ;;
+    "singleton names") return 0 ;;
+    "window geometry") return 0 ;;
     "UI state") return 0 ;;
+    "notification claim") return 0 ;;
   esac
   return 1
 }
@@ -2483,8 +3000,9 @@ break_eval() {
         printf 'no Qt6 qmllint on this host: the planted fault cannot be measured\n'
         return 1
       fi
-      local fake="$OUT/break/qml-root" missed="" fault rc out
-      for fault in bad-member no-prime hex-colour; do
+      local fake="$OUT/break/qml-root" missed="" fault rc out want
+      for fault in bad-member no-prime hex-colour spawn-outside-exempt; do
+        want=""
         # A fresh copy per fault: these plants edit the shipped widgets, and the row lints the tree it is
         # given, so the copy is the restore.
         rm -rf -- "$fake"
@@ -2510,16 +3028,35 @@ break_eval() {
           hex-colour)
             # A `%` delimiter: the replacement itself starts with a `#`, which would close an `s#..#`
             # expression and leave sed reporting a bad option instead of planting the colour.
-            sed -i 's%^        color: Palette.crust$%        color: "#f5e0dc"%' "$fake/quickshell/osd/Osd.qml"
+            sed -i 's%^        color: CatPalette.crust$%        color: "#f5e0dc"%' "$fake/quickshell/osd/Osd.qml"
             grep -qF 'color: "#f5e0dc"' "$fake/quickshell/osd/Osd.qml" || {
               printf 'the fixture did not plant an inline colour\n'
               return 1
             }
             ;;
+          spawn-outside-exempt)
+            # The exempt path is one file wide, so a subprocess anywhere else has to read as a fault. The
+            # import keeps the plant lint-clean, which is what forces the row to fail on the spawn law
+            # rather than on a syntax complaint about an unknown type.
+            sed -i 's#^import Quickshell.Hyprland$#&\nimport Quickshell.Io#' "$fake/quickshell/bar/Bar.qml"
+            sed -i 's#^    padding: 6$#&\n    Process { id: gateBreakSpawn }#' "$fake/quickshell/bar/Bar.qml"
+            grep -qF 'import Quickshell.Io' "$fake/quickshell/bar/Bar.qml" || {
+              printf 'the fixture did not import the process type\n'
+              return 1
+            }
+            grep -qF 'Process { id: gateBreakSpawn }' "$fake/quickshell/bar/Bar.qml" || {
+              printf 'the fixture did not plant a subprocess outside the exempt file\n'
+              return 1
+            }
+            want='the shell spawns a process in'
+            ;;
         esac
         out="$(check_osd_sources_impl "$fake" 2>&1)"
         rc=$?
         if [ "$rc" -eq 0 ]; then
+          missed="$missed $fault"
+        elif [ -n "$want" ] && ! printf '%s\n' "$out" | grep -qF "$want"; then
+          printf '%s -> the guard named %s never fired, only: %s\n' "$fault" "$want" "$(printf '%s' "$out" | head -2 | tr '\n' ';' | sed 's/;$//')"
           missed="$missed $fault"
         else
           printf '%s -> %s\n' "$fault" "$(printf '%s' "$out" | head -1)"
@@ -2568,9 +3105,9 @@ break_eval() {
           write-only)
             # The reader goes and a direct write appears: osdKind stays declared and stays touched from
             # outside, so only the read/write distinction can catch it.
-            sed -i 's#^                text: Ui\.osdKind$#                text: Palette.text#' "$fake/quickshell/osd/Osd.qml"
+            sed -i 's#^                text: Ui\.osdKind$#                text: CatPalette.text#' "$fake/quickshell/osd/Osd.qml"
             sed -i 's#^        onTriggered: Ui\.hideOsd()$#        onTriggered: { Ui.osdKind = "orphan"; Ui.hideOsd() }#' "$fake/quickshell/osd/Osd.qml"
-            landed 'text: Palette.text' "$fake/quickshell/osd/Osd.qml" || return 1
+            landed 'text: CatPalette.text' "$fake/quickshell/osd/Osd.qml" || return 1
             landed 'Ui.osdKind = "orphan"' "$fake/quickshell/osd/Osd.qml" || return 1
             grep -qF 'text: Ui.osdKind' "$fake/quickshell/osd/Osd.qml" && {
               printf 'the fixture left the osdKind reader in place\n'
@@ -2609,6 +3146,143 @@ break_eval() {
         elif ! printf '%s\n' "$out" | grep -qF "$want"; then
           # A fault that reddens the row for a reason other than its own guard proves nothing about the
           # guard, so say which one went missing instead of claiming a win.
+          printf '%s -> the guard named %s never fired, only: %s\n' "$fault" "$want" "$(printf '%s' "$out" | head -2 | tr '\n' ';' | sed 's/;$//')"
+          missed="$missed $fault"
+        else
+          printf '%s -> %s\n' "$fault" "$(printf '%s' "$out" | head -1)"
+        fi
+      done
+      if [ -n "$missed" ]; then
+        printf 'the row stayed green with%s planted\n' "$missed"
+        return 0
+      fi
+      return 1
+      ;;
+    "notification claim")
+      local fake="$OUT/break/notification-root" missed="" fault rc out want f nc_landed
+      nc_landed() {
+        grep -qF "$1" "$2" || {
+          printf 'the fixture did not plant %s\n' "$fault"
+          return 1
+        }
+      }
+      # Every plant edits the guard file or the doc that records its name, so a fresh copy per fault is the
+      # restore. The last one leaves the source laws clean and breaks the sandbox ask instead, which is how
+      # the live half proves it is the bus answering and not the row agreeing with itself.
+      for fault in no-file no-iface dup-iface no-doc abs-path-ask wrong-verb claim-in-ask \
+        claim-before-answer ungated-loader no-component timer-ask substring-match bare-equality \
+        wrong-bus-target; do
+        rm -rf -- "$fake"
+        mkdir -p "$fake/docs/tasks"
+        cp -r quickshell "$fake/quickshell"
+        cp "$NC_DOC" "$fake/$NC_DOC"
+        f="$fake/$NC_QML"
+        want=""
+        case "$fault" in
+          no-file)
+            rm -f "$f"
+            [ ! -f "$f" ] || {
+              printf 'the fixture left the guard file in place\n'
+              return 1
+            }
+            want='is missing while T011 is open'
+            ;;
+          no-iface)
+            sed -i '/readonly property string iface:/d' "$f"
+            grep -qF 'property string iface:' "$f" && {
+              printf 'the fixture left the interface declaration in place\n'
+              return 1
+            }
+            want="declares no 'iface' string literal"
+            ;;
+          dup-iface)
+            sed -i 's#console\.warn("cattinum: " + root.iface +#console.warn("cattinum: " + "org.freedesktop.Notifications" + root.iface +#' "$f"
+            nc_landed '"org.freedesktop.Notifications" + root.iface' "$f" || return 1
+            want='is written as a literal 2 times'
+            ;;
+          no-doc)
+            rm -f "$fake/$NC_DOC"
+            [ ! -f "$fake/$NC_DOC" ] || {
+              printf 'the fixture left the task doc in place\n'
+              return 1
+            }
+            want='is missing, so the interface the shell claims is recorded nowhere'
+            ;;
+          abs-path-ask)
+            sed -i 's#"busctl", "--user"#"/usr/bin/busctl", "--user"#' "$f"
+            nc_landed '"/usr/bin/busctl"' "$f" || return 1
+            want='names a path'
+            ;;
+          wrong-verb)
+            sed -i 's#"org.freedesktop.DBus", "ListNames"#"org.freedesktop.DBus", "GetConnectionUnixUser"#' "$f"
+            grep -qF '"ListNames"' "$f" && {
+              printf 'the fixture left the ListNames call in place\n'
+              return 1
+            }
+            want='the ask does not carry ListNames'
+            ;;
+          claim-in-ask)
+            sed -i 's#"org.freedesktop.DBus", "ListNames"#"org.freedesktop.DBus", "ListNames", "RequestName"#' "$f"
+            nc_landed '"ListNames", "RequestName"' "$f" || return 1
+            want='the ask also carries a name-ownership argument'
+            ;;
+          claim-before-answer)
+            # The flag still gets set and the server is still gated on it; only the order moves, which is
+            # the shape of a guard that defers nothing because it decides before it reads the answer.
+            sed -i '/^        root\.asked = true;$/d' "$f"
+            sed -i 's#^        root\.mayClaim = true;$#&\n        root.asked = true;#' "$f"
+            grep -qF 'root.asked = true;' "$f" || {
+              printf 'the fixture lost the ask-answered flag\n'
+              return 1
+            }
+            [ "$(grep -n 'root.mayClaim = true;' "$f" | head -1 | cut -d: -f1)" -lt \
+              "$(grep -n 'root.asked = true;' "$f" | head -1 | cut -d: -f1)" ] || {
+              printf 'the fixture did not move the flag behind the claim\n'
+              return 1
+            }
+            want='permits the claim before it records that the ask answered'
+            ;;
+          ungated-loader)
+            sed -i 's#active: root\.mayClaim#active: true#' "$f"
+            nc_landed 'active: true' "$f" || return 1
+            want='not gated on the flag the ask sets'
+            ;;
+          no-component)
+            sed -i '/^    Component {$/d' "$f"
+            grep -qE '^[[:space:]]*Component \{' "$f" && {
+              printf 'the fixture left the deferred Component in place\n'
+              return 1
+            }
+            want='constructed outside the deferred Component'
+            ;;
+          timer-ask)
+            sed -i 's#^    Loader {#    Timer { id: nag; interval: 5000; repeat: true; onTriggered: probe.running = true }\n\n    Loader {#' "$f"
+            nc_landed 'Timer { id: nag' "$f" || return 1
+            want='keeps a Timer'
+            ;;
+          substring-match)
+            sed -i 's#word === token#reply.indexOf(name) !== -1#' "$f"
+            nc_landed 'reply.indexOf(name)' "$f" || return 1
+            want='matches the reply by substring'
+            ;;
+          bare-equality)
+            # The other way a matcher can be wrong: comparing the raw name against a token the bus prints
+            # with quote characters around it never matches, so the guard would claim over an owner.
+            sed -i $'s#const token = \'\\"\' + name + \'\\"\';#const token = name;#' "$f"
+            nc_landed 'const token = name;' "$f" || return 1
+            want='wrapped in the quote characters busctl prints'
+            ;;
+          wrong-bus-target)
+            sed -i 's#"org.freedesktop.DBus", "ListNames"#"org.freedesktop.DBus.Unknown", "ListNames"#' "$f"
+            nc_landed '"org.freedesktop.DBus.Unknown"' "$f" || return 1
+            want='the private bus gave no answer'
+            ;;
+        esac
+        out="$(check_notification_claim_impl "$fake" 2>&1)"
+        rc=$?
+        if [ "$rc" -eq 0 ]; then
+          missed="$missed $fault"
+        elif ! printf '%s\n' "$out" | grep -qF "$want"; then
           printf '%s -> the guard named %s never fired, only: %s\n' "$fault" "$want" "$(printf '%s' "$out" | head -2 | tr '\n' ';' | sed 's/;$//')"
           missed="$missed $fault"
         else
@@ -2728,6 +3402,113 @@ break_eval() {
         return 1
       }
       check_view_clauses_impl "$fake"
+      ;;
+    "positioner size")
+      local fake="$OUT/break/qml-positioner-root"
+      rm -rf -- "$fake"
+      mkdir -p "$fake"
+      cp -r quickshell "$fake/quickshell"
+      # The literal line the live session died on, restored into the tree the row reads.
+      sed -i 's#^    padding: 6$#    padding: 6\n    implicitHeight: 28 + padding * 2#' "$fake/quickshell/bar/Bar.qml"
+      grep -qF 'implicitHeight: 28 + padding * 2' "$fake/quickshell/bar/Bar.qml" || {
+        printf 'the fixture did not plant a size assignment on the Positioner\n'
+        return 1
+      }
+      out="$(check_positioner_size_impl "$fake" 2>&1)"
+      rc=$?
+      [ "$rc" -ne 0 ] || { printf 'the row stayed green with the read-only assignment planted\n'; return 0; }
+      printf '%s\n' "$out" | grep -qF 'whose implicit size is read-only' || {
+        printf 'the guard named positioner-size never fired, only: %s\n' "$(printf '%s' "$out" | head -2 | tr '\n' ';' | sed 's/;$//')"
+        return 0
+      }
+      printf 'positioner-size guard -> %s\n' "$(printf '%s' "$out" | head -1)"
+      return 1
+      ;;
+    "singleton names")
+      if ! qml_probe_bin >/dev/null 2>&1; then
+        printf 'no Qt6 qmltestrunner on this host: the planted fault cannot be measured\n'
+        return 1
+      fi
+      local fake="$OUT/break/qml-name-root" rc out
+      rm -rf -- "$fake"
+      mkdir -p "$fake/quickshell/theme" || {
+        printf 'cannot write the singleton-name break sandbox\n'
+        return 1
+      }
+      # The name the shell shipped before the live session showed QtQuick owns it. Only a qmldir is
+      # copied, because that is the whole input the row reads.
+      printf 'module cattinum.theme\n\nsingleton Palette 0.0 Palette.qml\nTheme 0.0 Theme.qml\n' > "$fake/quickshell/theme/qmldir"
+      grep -qF 'singleton Palette 0.0 Palette.qml' "$fake/quickshell/theme/qmldir" || {
+        printf 'the fixture did not declare a singleton under a name QtQuick owns\n'
+        return 1
+      }
+      out="$(check_singleton_names_impl "$fake" 2>&1)"
+      rc=$?
+      [ "$rc" -ne 0 ] || { printf 'the row stayed green with the shadowed name planted\n'; return 0; }
+      printf '%s\n' "$out" | grep -qF 'Palette is exported by QtQuick' || {
+        printf 'the guard named shadowed-singleton never fired, only: %s\n' "$(printf '%s' "$out" | head -2 | tr '\n' ';' | sed 's/;$//')"
+        return 0
+      }
+      printf 'shadowed-singleton guard -> %s\n' "$(printf '%s' "$out" | head -1)"
+      return 1
+      ;;
+    "window geometry")
+      local fake="$OUT/break/qml-window-root" missed="" fault rc out want
+      for fault in list-anchors no-implicit-size deprecated-size; do
+        want=""
+        # A fresh copy per fault: these plants edit the shipped windows and the row reads the tree it is
+        # given, so the copy is the restore.
+        rm -rf -- "$fake"
+        mkdir -p "$fake"
+        cp -r quickshell "$fake/quickshell"
+        case "$fault" in
+          list-anchors)
+            # The exact line the shipped tree carried, restored: it parses, it lints, and it anchors
+            # nothing, which is the whole reason the row exists.
+            sed -i 's#^        anchors.top: true$#        anchors: ["top", "left", "right"]#' "$fake/quickshell/shell.qml"
+            grep -qF 'anchors: ["top", "left", "right"]' "$fake/quickshell/shell.qml" || {
+              printf 'the fixture did not plant the list anchors form\n'
+              return 1
+            }
+            want='anchors written as a list'
+            ;;
+          no-implicit-size)
+            # One clause removed, the file left valid: the window then keeps the toolkit default size and
+            # clips its own content, which no type check reports.
+            sed -i '/^        implicitHeight: bar.implicitHeight$/d' "$fake/quickshell/shell.qml"
+            grep -qF 'implicitHeight: bar.implicitHeight' "$fake/quickshell/shell.qml" && {
+              printf 'the fixture did not remove the window height clause\n'
+              return 1
+            }
+            want='declares no implicitHeight'
+            ;;
+          deprecated-size)
+            # The form QuickShell 0.3.2 prints "Setting height is deprecated" for, planted at the window's
+            # own level so the row has to distinguish it from a card that legitimately sets its height.
+            sed -i 's#^        exclusiveZone: bar.implicitHeight$#        height: 40\n        exclusiveZone: bar.implicitHeight#' "$fake/quickshell/shell.qml"
+            grep -qF '        height: 40' "$fake/quickshell/shell.qml" || {
+              printf 'the fixture did not plant a direct window size\n'
+              return 1
+            }
+            want='sets height directly'
+            ;;
+        esac
+        out="$(check_window_geometry_impl "$fake" 2>&1)"
+        rc=$?
+        if [ "$rc" -eq 0 ]; then
+          missed="$missed $fault"
+        elif [ -n "$want" ] && ! printf '%s\n' "$out" | grep -qF "$want"; then
+          printf '%s -> the guard named %s never fired, only: %s\n' "$fault" "$want" "$(printf '%s' "$out" | head -2 | tr '\n' ';' | sed 's/;$//')"
+          missed="$missed $fault"
+        else
+          printf '%s -> %s\n' "$fault" "$(printf '%s' "$out" | head -1)"
+        fi
+      done
+      if [ -n "$missed" ]; then
+        printf 'the row stayed green with%s planted\n' "$missed"
+        return 0
+      fi
+      return 1
       ;;
     "render byte-stable")
       local a="$OUT/break/render-a" b="$OUT/break/render-b"
