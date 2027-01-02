@@ -5,7 +5,7 @@
 
 use std::fs;
 use std::io::{Read, Write};
-use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -324,15 +324,12 @@ fn a_socket_left_by_a_killed_daemon_does_not_block_the_next_start() {
         socket.exists(),
         "the killed daemon had no chance to unlink its socket"
     );
-    let corpse = fs::metadata(&socket).expect("corpse metadata").ino();
-
-    // Existence proves nothing here — the name already exists. Only a different inode shows the next
-    // daemon removed the corpse and bound the name itself.
-    let daemon = spawn_daemon_until(&runtime, move |path| {
-        fs::metadata(path)
-            .map(|meta| meta.ino() != corpse)
-            .unwrap_or(false)
-    });
+    // Existence proves nothing here — the name already exists. An inode is no better: measured on
+    // this filesystem (ext4), five corpse→takeover cycles reused inode 8265907 every single time,
+    // so waiting for a different number can never finish. A *live listener* is the fact that
+    // distinguishes the new daemon from the corpse, and `connect` answers it the same way
+    // `bind_fresh` does: a corpse is refused, the daemon that took the name is not.
+    let daemon = spawn_daemon_until(&runtime, |path| UnixStream::connect(path).is_ok());
     let out = conversation(daemon.connect());
     assert!(out.contains(r#""reply":{"snapshot""#), "{out}");
 }

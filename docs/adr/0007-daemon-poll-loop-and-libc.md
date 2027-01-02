@@ -25,7 +25,7 @@ The options on the table were: a thread per peer with a blocking read and a chan
 
 ## Consequences
 
-- `core/`'s dependency set is five crates, not the three `AGENTS.md` recorded; the manifest comment on `libc` and `signal-hook` says which rule each one is paid for, and the gate has no dependency law to keep that honest — a future row is the place to add one.
+- `core/`'s dependency set is five crates, not the three `AGENTS.md` recorded; the manifest comment on `libc` and `signal-hook` says which rule each one is paid for, and the gate has no dependency law to keep that honest — a future row is the place to add one. What the two crates actually drag in, measured: `signal-hook` brings `signal-hook-registry` and `errno`, and the host `cargo tree -e normal` carries **no** Windows entry, though `Cargo.lock` records `windows-sys` and `windows-link` for targets this project never builds.
 - SPEC §2's parenthetical is now false as written. It is left in place because SPEC is the owner's verbatim document; the divergence is stated here, in the task doc, and in the T006 report so §2 can be amended by the owner rather than silently rewritten by a row.
 - The single-threaded loop means a slow peer stalls the round: `flush` writes what the peer takes now and keeps the rest for the next `POLLOUT`. A peer that never drains slows the others rather than being killed — acceptable for a bar and an OSD, and the first thing to revisit if a consumer ever streams.
 - `join reader threads` in §2's shutdown order is a deliberate no-op today. It becomes real in the row that adds the `/proc` sampler (T016), and the ordering rule itself is unchanged.
