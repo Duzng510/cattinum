@@ -128,8 +128,10 @@ find_empty_dirs() {
 
 # ---- Hygiene checks ----
 
-# `stat`, `sleep` and `timeout` are needed by the daemon lifecycle row, which has to watch a real
-# process reach a real state. Nothing in the product depends on them.
+# The daemon lifecycle row has to watch a real process reach a real state, so it needs three tools the
+# product never calls: `stat -c %a` grades the socket directory's mode, `sleep` is the only tick inside
+# `daemon_wait`, and `timeout` bounds both the stdio run and the second-daemon probe so a hung daemon
+# fails the row instead of the job. `daemon_wait` waits on a state the OS reports, never on a count.
 REQUIRED_BINS=(bash git cargo mktemp chmod grep sed awk find sort wc printf stat sleep timeout)
 
 check_tooling_audit() {
@@ -954,18 +956,32 @@ check_daemon_lifecycle_impl() {
       if [ ! -S "$DAEMON_SOCK" ]; then
         problems+=("the killed daemon left no stale socket, so nothing was measured")
       else
-        # Readiness is a second daemon refusing the name, not the socket existing: existence is
-        # already true of the corpse, and an inode would prove nothing either — measured on this
-        # filesystem (ext4), five corpse→takeover cycles reused inode 8265907 every time. A refusal
-        # means `bind_fresh` replaced the corpse and a listener now answers `connect()`. Frame
-        # serving over that rebound socket is `cargo test`'s job: the gate never opens `core.sock`.
-        if daemon_start 'daemon_live "$DAEMON_LAST_PID" && daemon_second_refused'; then
-          # The takeover run is stopped by SIGINT here; SIGTERM took the same path in step 3.
-          daemon_stop "$DAEMON_LAST_PID" INT ||
-            problems+=("SIGINT did not stop the daemon with exit 0")
-          [ ! -e "$DAEMON_SOCK" ] || problems+=("core.sock survived SIGINT")
+        # 4a. the takeover: a daemon that cannot re-bind over the corpse exits at once with a message,
+        # one that takes the name blocks in `poll()` until `timeout` stops it (124). An inode would
+        # prove nothing — measured on this ext4 filesystem, five corpse→takeover cycles reused inode
+        # 8265907 every single time, so waiting for a different number can never finish.
+        out="$(XDG_RUNTIME_DIR="$DAEMON_RT" timeout 3 "$DAEMON_BIN" daemon </dev/null 2>&1)"
+        rc=$?
+        if [ "$rc" -ne 124 ] || [ -n "$out" ]; then
+          problems+=("a stale core.sock blocked the next start (rc $rc): $(printf '%s' "$out" | head -1)")
         else
-          problems+=("a stale core.sock blocked the next start: $(head -1 "$DAEMON_SB/daemon.log" 2>/dev/null)")
+          # 4b. the takeover run left its own corpse, because `timeout` kills with SIGKILL and
+          # SIGKILL does not unlink. Removing that corpse here is what makes this check honest:
+          # from an absent name, a socket on this path can only be one the daemon under test bound,
+          # so the refusal asked for next is evidence about *that* daemon. Asking it while a stale
+          # name still sat there let the probe itself take over, steal the bus from the daemon it
+          # was checking, which exited on `held by a running daemon` and reddened a working tree.
+          # Frame serving over the rebound socket stays `cargo test`'s proof: the gate never opens
+          # `core.sock`.
+          rm -f "$DAEMON_SOCK"
+          if daemon_start 'daemon_live "$DAEMON_LAST_PID" && [ -S "$DAEMON_SOCK" ]'; then
+            daemon_second_refused || problems+=("a second daemon took the bus after the takeover")
+            daemon_stop "$DAEMON_LAST_PID" INT ||
+              problems+=("SIGINT did not stop the daemon with exit 0")
+            [ ! -e "$DAEMON_SOCK" ] || problems+=("core.sock survived SIGINT")
+          else
+            problems+=("no daemon started after a successful takeover run")
+          fi
         fi
       fi
     fi
@@ -1152,13 +1168,49 @@ break_eval() {
       check_cargo_test_impl "$crate"
       ;;
     "daemon lifecycle")
-      local crate; crate="$(break_clone_crate)"
-      sed -i 's|let _ = fs::remove_file(path);|// planted: shutdown stopped unlinking the socket|' "$crate/src/server.rs"
-      grep -q 'planted: shutdown stopped unlinking' "$crate/src/server.rs" || {
-        printf 'the fixture did not reach the shutdown path\n'
-        return 1
-      }
-      check_daemon_lifecycle_impl "$crate"
+      local crate missed="" fault rc out
+      crate="$(break_clone_crate)"
+      # Two faults, one per half of the row: the exit path that has to unlink the socket, and the
+      # probe that has to tell a live daemon from a corpse. A fixture that only reddens on the
+      # first lets the second half rot the moment the unlink test passes again.
+      for fault in unlink live-probe; do
+        case "$fault" in
+          unlink)
+            sed -i 's|let _ = fs::remove_file(path);|// planted: the daemon kept the socket open|' "$crate/src/server.rs"
+            grep -q 'planted: the daemon kept the socket open' "$crate/src/server.rs" || {
+              printf 'the fixture did not reach the shutdown path\n'
+              return 1
+            }
+            ;;
+          live-probe)
+            sed -i 's#match UnixStream::connect(path) {#match Err::<UnixStream, io::Error>(io::Error::from(io::ErrorKind::ConnectionRefused)) {#' "$crate/src/server.rs"
+            grep -q 'io::ErrorKind::ConnectionRefused' "$crate/src/server.rs" || {
+              printf 'the fixture did not reach the live/corpse probe\n'
+              return 1
+            }
+            ;;
+        esac
+        out="$(check_daemon_lifecycle_impl "$crate" 2>&1)"
+        rc=$?
+        case "$fault" in
+          unlink)
+            sed -i 's#// planted: the daemon kept the socket open#let _ = fs::remove_file(path);#' "$crate/src/server.rs"
+            ;;
+          live-probe)
+            sed -i 's#match Err::<UnixStream, io::Error>(io::Error::from(io::ErrorKind::ConnectionRefused)) {#match UnixStream::connect(path) {#' "$crate/src/server.rs"
+            ;;
+        esac
+        if [ "$rc" -eq 0 ]; then
+          missed="$missed $fault"
+        else
+          printf '%s -> %s\n' "$fault" "$(printf '%s' "$out" | head -1)"
+        fi
+      done
+      if [ -n "$missed" ]; then
+        printf 'the row stayed green with%s planted\n' "$missed"
+        return 0
+      fi
+      return 1
       ;;
     "render byte-stable")
       local a="$OUT/break/render-a" b="$OUT/break/render-b"

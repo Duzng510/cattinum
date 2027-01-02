@@ -18,7 +18,7 @@
 
 ## Layout and dependencies
 
-- `core/` — Rust crate (`cattinum_core` lib, `cattinum-core` bin) with `core/tests/`; daemon, NDJSON IPC, theme generator, telemetry. Dependencies: `serde`, `serde_json`, `toml`, plus `libc` and `signal-hook` for the daemon's one `poll()` loop and its stop signals (ADR 0007; `docs/SPEC.md` §2 still says `std`-only). Never depends on shell/QML code.
+- `core/` — Rust crate (`cattinum_core` lib, `cattinum-core` bin) with `core/tests/`; daemon, NDJSON IPC, theme generator, telemetry. Dependencies: `serde`, `serde_json`, `toml`, plus `libc` and `signal-hook` for the daemon's one `poll()` loop and its stop signals (ADR 0007; `docs/SPEC.md` §2 records that ruling and §8's open row points at it). Never depends on shell/QML code.
 - `hypr/` — Hyprland Lua config: `hyprland.lua` entry; `keybinds.lua`, `variables.lua` hand-written.
 - `quickshell/` — QuickShell 0.3.2 QML shell: bar, OSD, notifications, control centre, wallpaper, UI state, core client.
 - `scripts/` — session/UI helper scripts invoked from Hyprland keybinds.
