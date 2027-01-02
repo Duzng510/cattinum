@@ -1728,6 +1728,69 @@ check_singleton_names() {
   check_singleton_names_impl .
 }
 
+# ---- the geometry a layer surface is actually given: the anchors form and the window's own size ----
+#
+# `anchors` on a QuickShell window is a value type of four bools (quickshell-window.qmltypes declares
+# left/right/top/bottom), so `anchors: ["top", "left", "right"]` assigns nothing: the surface stays
+# unanchored and the compositor centres it. Both faults are invisible to qmllint — a JS list is not
+# type-checked against a value type, and a clause that was never written is not a wrong clause — and
+# both were measured on a live session: the bar arrived as a 100x100 surface at the centre of the screen
+# with the pills clipped at its edge. The row reads the window bodies themselves, so it needs no Qt
+# binary and runs on CI. Only clauses at the window's own level count; a card inside the window is
+# allowed to set its height. Nested window declarations are not graded (none exist in this tree).
+QML_WINDOW_AWK='
+function strip(s) { gsub(/"[^"]*"/, "S", s); gsub(/\/\/.*/, "", s); return s }
+FNR == 1 { win = ""; depth = 0 }
+{
+  line = strip($0)
+  if (line ~ /anchors[ \t]*:[ \t]*\[/)
+    printf "%s:%d: anchors written as a list, which anchors nothing (the type is four bools: anchors.top: true)\n", FILENAME, FNR
+  opn = gsub(/\{/, "{", line); clos = gsub(/\}/, "}", line)
+  if (win == "") {
+    if (line ~ /^[ \t]*(PanelWindow|FloatingWindow)[ \t]*\{/) {
+      win = line
+      sub(/^[ \t]*/, "", win); sub(/[ \t]*\{.*/, "", win)
+      windline = FNR; startdepth = depth; has_w = 0; has_h = 0; badsize = ""
+    }
+  } else {
+    if (depth == startdepth + 1) {
+      if (line ~ /^[ \t]*implicitWidth[ \t]*:/) has_w = 1
+      if (line ~ /^[ \t]*implicitHeight[ \t]*:/) has_h = 1
+      if (line ~ /^[ \t]*width[ \t]*:/) badsize = (badsize == "" ? "width" : badsize ", width")
+      if (line ~ /^[ \t]*height[ \t]*:/) badsize = (badsize == "" ? "height" : badsize ", height")
+    }
+    if (depth + opn - clos <= startdepth) {
+      if (!has_w) printf "%s:%d: %s declares no implicitWidth, so the surface keeps the 100x100 default\n", FILENAME, windline, win
+      if (!has_h) printf "%s:%d: %s declares no implicitHeight, so the surface keeps the 100x100 default\n", FILENAME, windline, win
+      if (badsize != "") printf "%s:%d: %s sets %s directly; QuickShell sizes a window from its implicit size\n", FILENAME, windline, win, badsize
+      win = ""
+    }
+  }
+  depth += opn - clos
+}
+END { if (win != "") printf "%s:%d: the %s block never closed, so its size clauses were not read\n", FILENAME, windline, win }
+'
+
+check_window_geometry_impl() {
+  local root="${1:-.}" hits nwin
+  local files=()
+  while IFS= read -r f; do files+=("$f"); done < <(qml_all_qml "$root")
+  [ ${#files[@]} -gt 0 ] || { printf 'no QML under %s while T008 is open\n' "$root"; return 1; }
+  nwin="$(grep -hE '^[[:space:]]*(PanelWindow|FloatingWindow)[[:space:]]*\{' "${files[@]}" 2>/dev/null | wc -l)"
+  [ "$nwin" -gt 0 ] || { printf 'no window object declared under %s/quickshell while T008 is open\n' "$root"; return 1; }
+  hits="$(awk "$QML_WINDOW_AWK" "${files[@]}" 2>&1)"
+  if [ -n "$hits" ]; then
+    printf '%s\n' "$hits"
+    return 1
+  fi
+  printf 'window geometry: %d QML file(s) and %d window object(s), every window naming implicitWidth and implicitHeight at its own level, no anchors list, no direct window size\n' "${#files[@]}" "$nwin"
+  return 0
+}
+
+check_window_geometry() {
+  check_window_geometry_impl .
+}
+
 check_osd_sources_impl() {
   local root="${1:-.}" lint types shim f hits problems=() n hex dup primed spawns=()
   lint="$(qml_lint_bin)" || { printf 'no Qt6 qmllint on this host\n'; return 2; }
@@ -2706,6 +2769,7 @@ add_spec "QML parameters + view clauses" "QML parameters" "T008" check_qml_param
 add_spec "QML parameters + view clauses" "view clauses" "T008" check_view_clauses
 add_spec "QML parameters + view clauses" "positioner size" "T008" check_positioner_size
 add_spec "QML parameters + view clauses" "singleton names" "T008" check_singleton_names
+add_spec "QML parameters + view clauses" "window geometry" "T008" check_window_geometry
 
 add_spec "Screenshot + pidfile" "screenshot" "T017" check_unimplemented
 
@@ -2729,6 +2793,7 @@ break_supported() {
     "OSD sources"|"QML parameters"|"view clauses") return 0 ;;
     "positioner size") return 0 ;;
     "singleton names") return 0 ;;
+    "window geometry") return 0 ;;
     "UI state") return 0 ;;
     "notification claim") return 0 ;;
   esac
@@ -3385,6 +3450,64 @@ break_eval() {
         return 0
       }
       printf 'shadowed-singleton guard -> %s\n' "$(printf '%s' "$out" | head -1)"
+      return 1
+      ;;
+    "window geometry")
+      local fake="$OUT/break/qml-window-root" missed="" fault rc out want
+      for fault in list-anchors no-implicit-size deprecated-size; do
+        want=""
+        # A fresh copy per fault: these plants edit the shipped windows and the row reads the tree it is
+        # given, so the copy is the restore.
+        rm -rf -- "$fake"
+        mkdir -p "$fake"
+        cp -r quickshell "$fake/quickshell"
+        case "$fault" in
+          list-anchors)
+            # The exact line the shipped tree carried, restored: it parses, it lints, and it anchors
+            # nothing, which is the whole reason the row exists.
+            sed -i 's#^        anchors.top: true$#        anchors: ["top", "left", "right"]#' "$fake/quickshell/shell.qml"
+            grep -qF 'anchors: ["top", "left", "right"]' "$fake/quickshell/shell.qml" || {
+              printf 'the fixture did not plant the list anchors form\n'
+              return 1
+            }
+            want='anchors written as a list'
+            ;;
+          no-implicit-size)
+            # One clause removed, the file left valid: the window then keeps the toolkit default size and
+            # clips its own content, which no type check reports.
+            sed -i '/^        implicitHeight: bar.implicitHeight$/d' "$fake/quickshell/shell.qml"
+            grep -qF 'implicitHeight: bar.implicitHeight' "$fake/quickshell/shell.qml" && {
+              printf 'the fixture did not remove the window height clause\n'
+              return 1
+            }
+            want='declares no implicitHeight'
+            ;;
+          deprecated-size)
+            # The form QuickShell 0.3.2 prints "Setting height is deprecated" for, planted at the window's
+            # own level so the row has to distinguish it from a card that legitimately sets its height.
+            sed -i 's#^        exclusiveZone: bar.implicitHeight$#        height: 40\n        exclusiveZone: bar.implicitHeight#' "$fake/quickshell/shell.qml"
+            grep -qF '        height: 40' "$fake/quickshell/shell.qml" || {
+              printf 'the fixture did not plant a direct window size\n'
+              return 1
+            }
+            want='sets height directly'
+            ;;
+        esac
+        out="$(check_window_geometry_impl "$fake" 2>&1)"
+        rc=$?
+        if [ "$rc" -eq 0 ]; then
+          missed="$missed $fault"
+        elif [ -n "$want" ] && ! printf '%s\n' "$out" | grep -qF "$want"; then
+          printf '%s -> the guard named %s never fired, only: %s\n' "$fault" "$want" "$(printf '%s' "$out" | head -2 | tr '\n' ';' | sed 's/;$//')"
+          missed="$missed $fault"
+        else
+          printf '%s -> %s\n' "$fault" "$(printf '%s' "$out" | head -1)"
+        fi
+      done
+      if [ -n "$missed" ]; then
+        printf 'the row stayed green with%s planted\n' "$missed"
+        return 0
+      fi
       return 1
       ;;
     "render byte-stable")
