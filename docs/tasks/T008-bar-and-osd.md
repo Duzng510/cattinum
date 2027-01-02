@@ -138,6 +138,8 @@ The plant writes `singleton Palette 0.0 Palette.qml` into a `qmldir` copy under 
 
 **Boundary that stays.** The row proves the name is free against this host's Qt6 table; it does not prove a colour reaches the screen. QuickShell ships `linktarget` only, so that stays the owner's live run, and the check that closes it is the render itself: pills filled, bar text in the palette colours, no `Unable to assign` burst.
 
+**CI read.** The GitHub runner has no `qmltestrunner`, so the row prints `SKIP (no Qt6 qmltestrunner on this host)` there and `verify` passes at `GATE: PASS (25 pass, 10 skip)` against this host's `30 pass, 5 skip`. That makes `singleton names` the fifth tooling-only `SKIP` alongside the four §217 already names (`hyprland-verify-config`, `terminal trio`, `fonts-vietnamese`, `OSD sources`' `qmllint` half) — no row is lost between the machines, and the name law is certified only where Qt6 tooling is installed. This is the deliberate consequence of skipping rather than installing a package, and it is why the runner is not in `REQUIRED_BINS`.
+
 ## Yellow-light choices
 
 - **`CoreClient` keeps the whole snapshot as one `var`.** Copying fields into declared properties would invent a surface the protocol doc has not agreed to; `refresh()` stores the reply and the only reader today is `daemonAlive`.
