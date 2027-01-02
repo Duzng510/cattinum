@@ -46,7 +46,7 @@ GATE: FAIL (1 check(s) failed, 26 pass, 6 skip)
 FAIL | OSD sources | OSD sources | bad-member -> Warning: …/tools/out/break/qml-root/quickshell/shell.qml:27:21: Member "osdVisivle" not found on type "Ui" [missing-property] ; no-prime -> the baseline guard does not precede the card call site in Osd.qml ; hex-colour -> 1 inline hex colour(s) outside the generated palette
 ```
 
-**CI is not this machine**: `UI state` is grep-and-count over repo files — no `qmllint`, no daemon, no session — so it runs for real on CI, which is where its coverage actually lands. The `OSD sources` row beside it keeps its host-only `qmllint` half and prints `SKIP` there, exactly as before.
+**CI is not this machine**: `UI state` is grep-and-count over repo files — no `qmllint`, no daemon, no session — so it runs for real on CI, which is where its coverage actually lands. Measured on this PR's own `verify` job, which logs the row's PASS line verbatim and ends `GATE: PASS (23 pass, 10 skip)` against this host's `27 pass, 6 skip`; the four-row delta is the tooling-only set (`hyprland-verify-config`, `terminal trio`, `fonts-vietnamese`, and `OSD sources`' qmllint half) that §217 requires to print `SKIP` rather than `FAIL`.
 
 ## Yellow-light choices
 
