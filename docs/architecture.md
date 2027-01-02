@@ -2,7 +2,7 @@
 
 Map of the running system: what each process owns, where a fact may be read, and which file is allowed to change what. `docs/SPEC.md` (Vietnamese, the owner's verbatim copy) stays authoritative; the `§` citations below point into it. Decisions are recorded in `docs/adr/`, and the working rules plus gate contract live in `README.md` and `AGENTS.md`.
 
-Status: the theme generator, the Hyprland config tree and the terminal trio are on disk and measured. The daemon, the QML shell, the scripts and the session entry are specified but not written, so this document describes boundaries that later rows must not cross, not behaviour you can run today.
+Status: the theme generator, the Hyprland config tree, the terminal trio and the daemon (`theme render` / `theme check` / `daemon`, both bus modes) are on disk and measured. The QML shell, the scripts and the session entry are specified but not written, so the sections below that describe them are boundaries a later row must not cross, not behaviour you can run today.
 
 ## Principles
 
@@ -17,7 +17,7 @@ Status: the theme generator, the Hyprland config tree and the terminal trio are 
 | Process | Owns | Must not |
 | --- | --- | --- |
 | Hyprland 0.57.2 | windows, workspaces, input, key bindings, the config tree under `hypr/` | — |
-| `cattinum-core` (daemon, `core/`) | NDJSON bus, `/proc` telemetry, the socket at `$XDG_RUNTIME_DIR/cattinum/core.sock` | hold a D-Bus connection, depend on a non-`std` runtime crate, spawn a UI |
+| `cattinum-core` (daemon, `core/`) | NDJSON bus, `/proc` telemetry, the socket at `$XDG_RUNTIME_DIR/cattinum/core.sock` | hold a D-Bus connection, spawn a UI, or wake on a clock (§2's `std`-only rule is superseded by ADR 0007, which spends the two added crates on one syscall and two signals) |
 | QuickShell 0.3.2 shell (`quickshell/`) | bar, OSD, notifications, control centre, wallpaper UI, desktop-bus reads | run a periodic wake-up, register a global shortcut (the API does not exist) |
 | Scripts (`scripts/`, later rows) | the handoff between a key press and a state file | poll, or write outside the repo and `$XDG_STATE_HOME/cattinum/` before adoption |
 
@@ -26,8 +26,9 @@ Keys reach the shell only through Hyprland bindings that call scripts, and the s
 ## Tree (§3)
 
 ```
-core/          Cargo.toml · Cargo.lock · src/{lib,main,render,theme}.rs · tests/render.rs   on disk today
-               planned: src/{bus,dispatch,env,protocol,server,sources,telemetry}.rs · tests/{bus,daemon,dispatch,protocol,sources,telemetry}.rs
+core/          Cargo.toml · Cargo.lock · src/{lib,main,render,theme}.rs · tests/render.rs
+               T006: src/{bus,dispatch,env,protocol,server}.rs · tests/{bus,daemon,dispatch,protocol}.rs
+               planned: src/{sources,telemetry}.rs · tests/{sources,telemetry}.rs
 hypr/          hyprland.lua (hand-written entry) · config/{appearance,animations}.lua · config/profiles/*.lua (generated)
                planned, hand-written: config/{keybinds,variables}.lua (T015)
 quickshell/    theme/Theme.qml (generated)
@@ -76,9 +77,9 @@ Repo-side only, still. Where these files are installed is undecided (`docs/SPEC.
 
 ## Daemon and shutdown model (§2)
 
-Event-driven, `std`-only, one JSON value per line over NDJSON: `cattinum-core daemon --stdout` speaks the bus on stdin/stdout, `cattinum-core daemon` serves the socket. Today the binary only implements `theme render` / `theme check`; the daemon is T006's deliverable and `docs/ipc-protocol.md` is written **before** any widget consumes it.
+Event-driven, one JSON value per line over NDJSON: `cattinum-core daemon --stdout` speaks the bus on stdin/stdout, `cattinum-core daemon` serves the socket. Both are implemented in T006 — the binary is now `theme render` / `theme check` / `daemon`, and `docs/ipc-protocol.md` was written **before** any widget consumes it. The loop is a single-threaded `poll()` (ADR 0007), which is why `core/` carries `libc` and `signal-hook` next to the three crates §2 assumed; the frame grammar, the refusals and the readiness rules live there, not here.
 
-Shutdown order is fixed by §2: stop accepting → mark sources stopping → join the `/proc` and socket reader threads → close the socket → **remove `core.sock`** → exit, with no thread and no process left behind. SIGTERM and SIGINT take the same path. A blocking `accept()` must release within a bounded number of steps on a stop signal; the preferred mechanism is a self-pipe-style wake-up rather than `set_nonblocking` + sleep. What is **not** settled, and stays open in §8 rather than being invented here: how `std` catches the signals without a crate, the exact wake mechanism, how a stale socket is distinguished from a live one without polling, thread count, channel type, timeouts.
+Shutdown order is fixed by §2: stop accepting → mark sources stopping → join the `/proc` and socket reader threads → close the socket → **remove `core.sock`** → exit, with no thread and no process left behind. SIGTERM and SIGINT take the same path. A blocked `poll()` releases on the signal itself (`EINTR`), so the stop is one step rather than a wake-up descriptor; the join step is a no-op until a row adds a thread. A stale socket is told apart from a live one by one `connect`, not by a sleep. Still **chưa đo**, and deliberately not given numbers here: the `/proc` sampler's interval and channel (T016), thread count once threads exist, and any timeout.
 
 ## Module ownership (§2)
 
@@ -92,7 +93,7 @@ Shutdown order is fixed by §2: stop accepting → mark sources stopping → joi
 Two safeguards ride along:
 
 - **Crate name.** The package is `cattinum`, the lib target is `cattinum_core`, the bin target is `cattinum-core`; all three are declared explicitly, because omitting `[lib]`/`[[bin]]` yields a binary named `cattinum`, and a lib named `core` would shadow the built-in `::core` (§2). The bin is never placed on `$PATH` (ADR 0006).
-- **Dependency surface.** `serde_json` is built `default-features = false, features = ["std"]` so a later feature cannot quietly pull a new crate into the tree; `cargo tree -e features` is the proof, and `unsafe_code = "deny"` is a crate-level lint. `rust-version = "1.85"` is a floor, not a target — this host builds on `rustc 1.101.0` (§2, measured).
+- **Dependency surface.** Five declared crates, each with a rule it is paid for: `serde` + `serde_json` + `toml` for the generator and the frames, `libc` for the one `poll()` call, `signal-hook` for SIGTERM/SIGINT (`std` has neither a readiness query nor a signal API — ADR 0007). `serde_json` is `default-features = false, features = ["std"]` and `signal-hook` is `default-features = false`, so a later feature cannot quietly widen them; `cargo tree -e features` is the proof. The narrowing has a limit worth stating: `signal-hook` still brings `signal-hook-registry` and `errno`, and the measured normal-dependency closure is 24 crates besides the package itself (`cargo tree -e normal`, counted 2027-01-02), most of it `toml` and the `serde` derive machinery. `unsafe_code = "deny"` with exactly one allow site is the gate's count. `rust-version = "1.85"` is a floor, not a target — this host builds on `rustc 1.101.0` (§2, measured).
 
 ## Install location (§7)
 
