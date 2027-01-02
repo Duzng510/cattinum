@@ -1,0 +1,3 @@
+module cattinum.services
+
+singleton CoreClient 0.0 CoreClient.qml

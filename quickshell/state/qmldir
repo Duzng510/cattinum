@@ -1,0 +1,3 @@
+module cattinum.state
+
+singleton Ui 0.0 Ui.qml
