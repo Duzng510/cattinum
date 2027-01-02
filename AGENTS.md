@@ -21,7 +21,7 @@
 - `core/` — Rust crate (`cattinum_core` lib, `cattinum-core` bin) with `core/tests/`; daemon, NDJSON IPC, theme generator, telemetry. Dependencies: `serde`, `serde_json`, `toml`, plus `libc` and `signal-hook` for the daemon's one `poll()` loop and its stop signals (ADR 0007; `docs/SPEC.md` §2 records that ruling and §8's open row points at it). Never depends on shell/QML code.
 - `hypr/` — Hyprland Lua config: `hyprland.lua` entry; `keybinds.lua`, `variables.lua` hand-written.
 - `quickshell/` — QuickShell 0.3.2 QML shell: bar, OSD, notifications, control centre, wallpaper, UI state, core client.
-- `scripts/` — session/UI helper scripts invoked from Hyprland keybinds.
+- `scripts/` — session entry (`start-session.sh`: daemon + `hypr.sig` + `start-hyprland` handoff) plus the UI helper scripts invoked from Hyprland keybinds.
 - `theme/` — single colour source `catppuccin-mocha.toml`.
 - `terminal/` — ghostty, starship, fastfetch config, all generated from the theme source (nothing here is linked into `$XDG_CONFIG_HOME` yet).
 - `tools/` — `verify.sh` gate plus gitignored `out/` scratch and fixtures.
@@ -34,6 +34,7 @@
 - `bash tools/verify.sh --live` — adds on-session probes (never on CI).
 - `bash tools/verify.sh --break <row>` — plants a fault in `tools/out/` fixtures and requires that row to print `FAIL`.
 - Daemon: `cargo run --manifest-path core/Cargo.toml -- daemon --stdout` (NDJSON on stdin/stdout) or `-- daemon` (socket).
+- Session: `bash scripts/start-session.sh` (daemon + runtime dir + handoff); `bash scripts/start-session.sh --stamp` is the in-session branch `hypr/hyprland.lua` calls. Never run it against the live `$XDG_RUNTIME_DIR` from the gate.
 
 ## Repo conventions
 

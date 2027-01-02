@@ -132,7 +132,12 @@ find_empty_dirs() {
 # product never calls: `stat -c %a` grades the socket directory's mode, `sleep` is the only tick inside
 # `daemon_wait`, and `timeout` bounds both the stdio run and the second-daemon probe so a hung daemon
 # fails the row instead of the job. `daemon_wait` waits on a state the OS reports, never on a count.
-REQUIRED_BINS=(bash git cargo mktemp chmod grep sed awk find sort wc printf stat sleep timeout)
+# `cat`, `mv` and `rmdir` are here because the launcher row executes scripts/start-session.sh, whose
+# atomic write is `mktemp` + `mv`, whose pidfile trust reads `cat` and whose teardown ends in `rmdir`:
+# a host without one of them must read `required binary missing`, not a step failing for a reason that
+# points somewhere else. Other coreutils the gate calls (`cp cut env head mkdir rm tail tr`) stay
+# undeclared — this list names what absence is reported for, it is not a command inventory.
+REQUIRED_BINS=(bash git cargo mktemp chmod grep sed awk find sort wc printf stat sleep timeout cat mv rmdir)
 
 check_tooling_audit() {
   local missing=() b
@@ -663,15 +668,23 @@ check_hyprland_verify_impl() {
     printf 'hyprland entry config %s is missing\n' "$entry"
     return 1
   fi
-  local sb="$OUT/hypr-verify" p out rc bad=()
+  local sb="$OUT/hypr-verify" p out rc bad=() sig
   rm -rf -- "$sb"
   mkdir -p "$sb/state/cattinum" "$sb/runtime"
   for p in beauty eco; do
     printf '%s\n' "$p" > "$sb/state/cattinum/profile"
-    out="$(XDG_STATE_HOME="$PWD/$sb/state" XDG_RUNTIME_DIR="$PWD/$sb/runtime" hyprland --verify-config --config "$entry" 2>&1)"
+    # $sb is already absolute: "$PWD/$sb" doubles the tree and the config then reads a profile file
+    # that was never written, so the second iteration silently verifies the first one's profile.
+    out="$(XDG_STATE_HOME="$sb/state" XDG_RUNTIME_DIR="$sb/runtime" hyprland --verify-config --config "$entry" 2>&1)"
     rc=$?
     if [ "$rc" -ne 0 ] || ! printf '%s\n' "$out" | grep -q '^config ok$'; then
       bad+=("$p exited $rc: $(printf '%s\n' "$out" | strip_root | grep -v '^[[:space:]]*$' | tail -1)")
+    fi
+    # The entry config stamps its own signature through the launcher (T007), and that write is the
+    # only file the config parse makes: graded here, it cannot land in the live runtime dir unnoticed.
+    sig="$(cat "$sb/runtime/cattinum/hypr.sig" 2>/dev/null)"
+    if [ -n "$sig" ] && [ "$sig" != "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]; then
+      bad+=("$p stamped a signature that is not the environment's: $sig")
     fi
   done
   if [ ${#bad[@]} -gt 0 ]; then
@@ -1000,6 +1013,369 @@ check_daemon_lifecycle() {
   check_daemon_lifecycle_impl core
 }
 
+# ---- launcher handoff ----
+
+# The launcher is measured against stubs on PATH, and the isolation of that measurement is itself
+# asserted: the row reads /proc/<daemon pid>/cmdline back and requires argv[0] to be the stub, so a
+# real core/target/*/cattinum-core present on this machine could never be used by accident.
+LAUNCH_SB="tools/out/launcher"
+LAUNCH_SCRIPT=""
+LAUNCH_STUB=""
+LAUNCH_HOME=""
+LAUNCH_RT=""
+LAUNCH_STATE=""
+LAUNCH_CONFIG=""
+LAUNCH_DATA=""
+LAUNCH_LOG=""
+LAUNCH_SIG=""
+LAUNCH_SYSFS=""
+LAUNCH_HYPRLAND="block"
+LAUNCH_GUARDBIN=""
+LAUNCH_GUARDLOG=""
+
+# The creating and destructive names, recorded and refused: a refusal to run a guard is only evidence
+# when the argv it would have used is captured. `/` is not expected to be unwritable — this row can run
+# as root — so the fault is graded on the command the launcher asked for, never on a permission error.
+launcher_guard_bin() { # $1 = directory
+  local name
+  mkdir -p "$1"
+  for name in mktemp rm rmdir; do
+    cat >"$1/$name" <<'GUARD'
+#!/usr/bin/env bash
+{
+  printf '%s' "${0##*/}"
+  for arg in "$@"; do printf '\t%s' "$arg"; done
+  printf '\n'
+} >>"$GUARD_LOG"
+exit 127
+GUARD
+    chmod 755 "$1/$name"
+  done
+}
+
+launcher_stub_core() { # $1 = path
+  cat >"$1" <<'STUB'
+#!/usr/bin/env bash
+# The launcher trusts a pidfile by argv[0], and a real daemon is an ELF whose argv[0] is its own
+# path. A script would report the interpreter there, so the stub re-execs under its own name to
+# present the same signature the rule inspects.
+if [ "${STUB_ARGV:-}" != "set" ]; then
+  export STUB_ARGV=set
+  exec -a "$0" bash "$0" "$@"
+fi
+printf 'core\t%s\t%s\tenv=%s\n' "$0" "$$" "${CATTINUM_BACKLIGHT:-<unset>}" >>"$STUB_LOG"
+[ "${1:-}" = daemon ] || exit 1
+case "${2:-}" in --stdout) exit 0 ;; esac
+trap 'printf "core-term\t%s\n" "$$" >>"$STUB_LOG"; exit 0' TERM INT
+while :; do sleep 0.05; done
+STUB
+  chmod 755 "$1"
+}
+
+launcher_stub_hyprland() { # $1 = path
+  cat >"$1" <<'STUB'
+#!/usr/bin/env bash
+printf 'hyprland\t%s\t%s\t%s\n' "$0" "$$" "$*" >>"$STUB_LOG"
+case "${STUB_HYPRLAND:-block}" in
+  block)
+    trap 'printf "hyprland-term\t%s\n" "$$" >>"$STUB_LOG"; exit 0' TERM INT
+    while :; do sleep 0.05; done
+    ;;
+esac
+exit 0
+STUB
+  chmod 755 "$1"
+}
+
+# env -i, a fabricated HOME, every XDG directory inside the sandbox: the same seam
+# docs/isolation-and-testing.md requires of the trio probes. /usr/bin:/bin is on PATH so coreutils
+# resolve, and it holds no cattinum-core — the stub directory is first, and check 4 proves the
+# launcher really ran that file rather than a binary sitting in the tree.
+launcher_run() { # $1 = preset CATTINUM_BACKLIGHT (empty to leave it unset), then the script arguments
+  local preset="$1"
+  shift
+  env -i "HOME=$LAUNCH_HOME" "PATH=$LAUNCH_STUB:/usr/bin:/bin" "XDG_CONFIG_HOME=$LAUNCH_CONFIG" \
+    "XDG_DATA_HOME=$LAUNCH_DATA" "XDG_STATE_HOME=$LAUNCH_STATE" "XDG_RUNTIME_DIR=$LAUNCH_RT" \
+    "STUB_LOG=$LAUNCH_LOG" "STUB_HYPRLAND=$LAUNCH_HYPRLAND" \
+    "HYPRLAND_INSTANCE_SIGNATURE=$LAUNCH_SIG" \
+    ${preset:+"CATTINUM_BACKLIGHT=$preset"} bash "$LAUNCH_SCRIPT" \
+    --backlight-sysfs "$LAUNCH_SYSFS" "$@"
+}
+
+# The same launcher run with $XDG_RUNTIME_DIR taken away, and the argv-recording shims ahead of the
+# stubs on PATH: what this measures is the command the launcher asked the shell for, not the damage it
+# could do. $1 = "unset" or "empty", then the script arguments; stdout and stderr come back together.
+launcher_run_no_rt() {
+  local state="$1" rt=()
+  shift
+  [ "$state" = "empty" ] && rt=("XDG_RUNTIME_DIR=")
+  : >"$LAUNCH_GUARDLOG"
+  : >"$LAUNCH_LOG"
+  env -i "HOME=$LAUNCH_HOME" "PATH=$LAUNCH_GUARDBIN:$LAUNCH_STUB:/usr/bin:/bin" \
+    "XDG_CONFIG_HOME=$LAUNCH_CONFIG" "XDG_DATA_HOME=$LAUNCH_DATA" "XDG_STATE_HOME=$LAUNCH_STATE" \
+    ${rt[@]+"${rt[@]}"} "STUB_LOG=$LAUNCH_LOG" "STUB_HYPRLAND=block" \
+    "GUARD_LOG=$LAUNCH_GUARDLOG" "HYPRLAND_INSTANCE_SIGNATURE=$LAUNCH_SIG" \
+    timeout 10 bash "$LAUNCH_SCRIPT" --backlight-sysfs "$LAUNCH_SYSFS" "$@" 2>&1
+}
+
+# The stubs block by design, so a launcher that got past its guard has to be bounded, and whatever it
+# started has to be reaped by name: the row is judging the refusal, not inheriting a hung gate.
+launcher_reap_log() {
+  local pid
+  while IFS= read -r pid; do
+    [ -n "$pid" ] && daemon_live "$pid" && kill -KILL "$pid" 2>/dev/null
+  done < <(awk -F'\t' '$1=="core" || $1=="hyprland" {print $3}' "$LAUNCH_LOG")
+}
+
+# Bounded join, then reap: a bare `wait` on a child the launcher never stopped would hang the gate.
+launcher_join() { # $1 = pid; the exit status is the caller's $?
+  local pid="$1" i
+  for ((i = 0; i < DAEMON_TICKS; i++)); do
+    daemon_live "$pid" || break
+    sleep 0.05
+  done
+  daemon_live "$pid" && kill -KILL "$pid" 2>/dev/null
+  wait "$pid" 2>/dev/null
+}
+
+launcher_prepare() { # $1 = absolute repo root under test
+  LAUNCH_SCRIPT="$1/scripts/start-session.sh"
+  LAUNCH_HOME="$ROOT/$LAUNCH_SB/home"
+  LAUNCH_RT="$ROOT/$LAUNCH_SB/runtime"
+  LAUNCH_STATE="$ROOT/$LAUNCH_SB/state"
+  LAUNCH_CONFIG="$ROOT/$LAUNCH_SB/config"
+  LAUNCH_DATA="$ROOT/$LAUNCH_SB/data"
+  LAUNCH_STUB="$ROOT/$LAUNCH_SB/stubbin"
+  LAUNCH_LOG="$ROOT/$LAUNCH_SB/stub.log"
+  LAUNCH_SYSFS="$ROOT/$LAUNCH_SB/sysfs"
+  LAUNCH_GUARDBIN="$ROOT/$LAUNCH_SB/guardbin"
+  LAUNCH_GUARDLOG="$ROOT/$LAUNCH_SB/guard.log"
+  LAUNCH_SIG="gate-sig-$$"
+  rm -rf -- "$LAUNCH_SB"
+  mkdir -p "$LAUNCH_HOME" "$LAUNCH_RT/cattinum" "$LAUNCH_STATE" "$LAUNCH_CONFIG" \
+    "$LAUNCH_DATA" "$LAUNCH_STUB" "$LAUNCH_SYSFS"
+  launcher_guard_bin "$LAUNCH_GUARDBIN"
+  launcher_stub_core "$LAUNCH_STUB/cattinum-core"
+  launcher_stub_hyprland "$LAUNCH_STUB/start-hyprland"
+  : >"$LAUNCH_LOG"
+}
+
+launcher_device() { # $1 = sysfs dir, $2 = name, $3 = max_brightness, $4 = type
+  local dir="$1/$2"
+  mkdir -p "$dir"
+  printf '12\n' >"$dir/actual_brightness"
+  printf '%s\n' "$3" >"$dir/max_brightness"
+  [ -z "$4" ] || printf '%s\n' "$4" >"$dir/type"
+}
+
+# One launcher run against a fabricated /sys/class/backlight. The value the row reads back is the one
+# the daemon child was handed in its environment, which is how the OSD gets it (docs/SPEC.md §0 note 3).
+launcher_backlight() { # $1 = name, $2 = preset, $3 = expected, $4 = stderr pattern, $5 = devices
+  local name="$1" preset="$2" want="$3" warn="$4" devices="$5" err got spec
+  local -a specs=()
+  LAUNCH_SYSFS="$ROOT/$LAUNCH_SB/sysfs-$name"
+  rm -rf -- "$LAUNCH_SYSFS"
+  mkdir -p "$LAUNCH_SYSFS"
+  IFS=, read -ra specs <<<"$devices"
+  for spec in "${specs[@]}"; do
+    [ -n "$spec" ] || continue
+    launcher_device "$LAUNCH_SYSFS" "${spec%%:*}" "$(cut -d: -f2 <<<"$spec")" "$(cut -d: -f3 <<<"$spec")"
+  done
+  : >"$LAUNCH_LOG"
+  err="$(launcher_run "$preset" 2>&1 >/dev/null)"
+  got="$(awk -F'\t' '$1=="core"{print $4}' "$LAUNCH_LOG" | tail -1)"
+  [ "$got" = "env=$want" ] || {
+    printf 'backlight %s: the daemon was handed "%s", expected "%s"\n' "$name" "$got" "env=$want"
+    return 1
+  }
+  [ -z "$warn" ] || grep -qE -- "$warn" <<<"$err" || {
+    printf 'backlight %s: left the name %s but logged nothing about it: %s\n' "$name" "$want" "$err"
+    return 1
+  }
+  return 0
+}
+
+check_launcher_handoff_impl() {
+  local root="${1:-.}" repo_dir rowlabel want got out rc lpid dpid hpid state problems=() row
+  local -a fields=()
+  repo_dir="$(cd -- "$root" && pwd)"
+  if [ ! -f "$repo_dir/scripts/start-session.sh" ]; then
+    printf 'scripts/start-session.sh is missing from %s\n' "$root"
+    return 1
+  fi
+  launcher_prepare "$repo_dir"
+
+  # 1. --stamp records the compositor's signature: a 0600 file inside a 0700 directory, created here
+  # because nothing else may make it (docs/SPEC.md §3 gives the launcher that file).
+  LAUNCH_HYPRLAND=exit
+  out="$(launcher_run '' --stamp 2>&1)"
+  rc=$?
+  [ "$rc" -eq 0 ] || problems+=("--stamp exited $rc: $(printf '%s' "$out" | head -1)")
+  [ "$(cat "$LAUNCH_RT/cattinum/hypr.sig" 2>/dev/null)" = "$LAUNCH_SIG" ] ||
+    problems+=("--stamp wrote the wrong signature")
+  [ "$(stat -c '%a' "$LAUNCH_RT/cattinum/hypr.sig" 2>/dev/null)" = "600" ] ||
+    problems+=("hypr.sig is not 0600")
+  [ "$(stat -c '%a' "$LAUNCH_RT/cattinum")" = "700" ] ||
+    problems+=("the stamped runtime directory is not 0700")
+
+  # 2. a signature that cannot name a session is refused instead of written: the file that was there
+  # keeps its content, so a half-written sig can never aim a reload at an instance that is gone.
+  for want in "empty:" "whitespace:two lines" "newline:$(printf 'two\nlines')"; do
+    rowlabel="${want%%:*}"
+    LAUNCH_SIG="${want#*:}"
+    printf 'sentinel\n' >"$LAUNCH_RT/cattinum/hypr.sig"
+    out="$(launcher_run '' --stamp 2>&1)"
+    rc=$?
+    [ "$rc" -ne 0 ] || problems+=("--stamp accepted a $rowlabel signature")
+    [ "$(cat "$LAUNCH_RT/cattinum/hypr.sig")" = "sentinel" ] ||
+      problems+=("--stamp overwrote hypr.sig with a $rowlabel value")
+  done
+
+  # 3. the signature reaches the file from inside the session, which is the only place it is known.
+  # The command string is concatenated at runtime, so the two halves are asked for separately.
+  grep -qE "hl[.]exec_cmd[(].*--stamp" "$repo_dir/hypr/hyprland.lua" &&
+    grep -qF "/scripts/start-session.sh" "$repo_dir/hypr/hyprland.lua" ||
+    problems+=("hypr/hyprland.lua never calls the launcher with --stamp")
+
+  # 4-5. launch mode against the stubs: stale signature removed before the handoff, the handoff
+  # naming the repo config, the bus held by the PATH stub, and the session exit reaping all of it.
+  LAUNCH_HYPRLAND=block
+  LAUNCH_SIG="fresh-instance"
+  : >"$LAUNCH_LOG"
+  printf 'crashed-session-sig\n' >"$LAUNCH_RT/cattinum/hypr.sig"
+  launcher_run '' >"$ROOT/$LAUNCH_SB/launcher.log" 2>&1 &
+  lpid=$!
+  if ! daemon_wait 'grep -q "^hyprland" "$LAUNCH_LOG" && grep -q "^core" "$LAUNCH_LOG"'; then
+    problems+=("the launcher never handed off: $(head -1 "$ROOT/$LAUNCH_SB/launcher.log")")
+  else
+    want="-- --config $repo_dir/hypr/hyprland.lua"
+    got="$(awk -F'\t' '$1=="hyprland"{print $4}' "$LAUNCH_LOG" | tail -1)"
+    [ "$got" = "$want" ] || problems+=("the handoff ran \"$got\" instead of \"$want\"")
+    [ ! -e "$LAUNCH_RT/cattinum/hypr.sig" ] ||
+      problems+=("the launcher handed off with a stale hypr.sig still in place")
+    hpid="$(awk -F'\t' '$1=="hyprland"{print $3}' "$LAUNCH_LOG" | tail -1)"
+    dpid="$(awk -F'\t' '$1=="core"{print $3}' "$LAUNCH_LOG" | tail -1)"
+    [ "$(cat "$LAUNCH_RT/cattinum/core.pid" 2>/dev/null)" = "$dpid" ] ||
+      problems+=("core.pid does not name the daemon the launcher started")
+    got="$(tr '\0' '\n' <"/proc/$dpid/cmdline" 2>/dev/null | head -1)"
+    [ "$got" = "$LAUNCH_STUB/cattinum-core" ] ||
+      problems+=("the daemon the launcher started is \"$got\", not the stub on PATH")
+
+    kill -TERM "$hpid" 2>/dev/null || problems+=("the session stub is not running")
+    daemon_wait '! daemon_live "$hpid"' || problems+=("the session stub never exited")
+    daemon_wait '! daemon_live "$lpid"' || problems+=("the launcher outlived the session it started")
+    launcher_join "$lpid"
+    rc=$?
+    [ "$rc" -eq 0 ] || problems+=("the launcher exited $rc after the session ended")
+    daemon_live "$dpid" && problems+=("the daemon outlived the session")
+    grep -q '^core-term' "$LAUNCH_LOG" || problems+=("the daemon was never sent SIGTERM")
+    [ ! -e "$LAUNCH_RT/cattinum/core.pid" ] || problems+=("core.pid survived teardown")
+    [ ! -d "$LAUNCH_RT/cattinum" ] || problems+=("teardown left the runtime directory behind")
+  fi
+
+  LAUNCH_HYPRLAND=exit
+
+  # 6. the pidfile is trusted by argv, both directions. A recycled pid (this one is a `sleep`) must
+  # start a daemon; a live pid whose argv is the daemon must not start a second one.
+  sleep 300 &
+  dpid=$!
+  mkdir -p "$LAUNCH_RT/cattinum"
+  printf '%s\n' "$dpid" >"$LAUNCH_RT/cattinum/core.pid"
+  : >"$LAUNCH_LOG"
+  launcher_run '' >/dev/null 2>&1
+  got="$(awk -F'\t' '$1=="core"{print $3}' "$LAUNCH_LOG" | tail -1)"
+  { [ -n "$got" ] && [ "$got" != "$dpid" ]; } ||
+    problems+=("a pidfile whose argv is not cattinum-core started no daemon")
+  daemon_live "$dpid" || problems+=("the launcher stopped a process it did not start")
+  kill -TERM "$dpid" 2>/dev/null
+  launcher_join "$dpid"
+
+  mkdir -p "$LAUNCH_RT/cattinum"
+  : >"$LAUNCH_LOG"
+  : >"$LAUNCH_LOG.pre"
+  STUB_LOG="$LAUNCH_LOG.pre" "$LAUNCH_STUB/cattinum-core" daemon &
+  hpid=$!
+  # The stub replaces its own image before it logs, so that line is what makes its /proc argv final;
+  # writing the pidfile any earlier would race the exec and report a mismatch the launcher must not see.
+  if ! daemon_wait 'grep -q "^core" "$LAUNCH_LOG.pre"'; then
+    problems+=("the pre-started daemon never came up, so the adopt case measured nothing")
+  fi
+  printf '%s\n' "$hpid" >"$LAUNCH_RT/cattinum/core.pid"
+  launcher_run '' >/dev/null 2>&1
+  grep -q '^hyprland' "$LAUNCH_LOG" ||
+    problems+=("the adopt case never reached the handoff, so it proved nothing about the pidfile")
+  ! grep -q '^core' "$LAUNCH_LOG" || problems+=("a second daemon started while the pidfile named a live one")
+  daemon_wait '! daemon_live "$hpid"' || problems+=("the adopted daemon was left running")
+  launcher_join "$hpid"
+  grep -q '^core-term' "$LAUNCH_LOG.pre" || problems+=("the adopted daemon was never sent SIGTERM")
+
+  # 7. backlight resolution, one branch per row, against a fabricated sysfs tree.
+  while IFS= read -r row; do
+    [ -n "$row" ] || continue
+    IFS='|' read -ra fields <<<"$row"
+    if ! out="$(launcher_backlight "${fields[0]:-}" "${fields[1]:-}" "${fields[2]:-}" \
+      "${fields[3]:-}" "${fields[4]:-}")"; then
+      problems+=("$out")
+    fi
+  done <<'CASES'
+none||<unset>||
+single||intel_backlight||intel_backlight:100:raw
+max-zero||<unset>||webcam0:0:raw
+tie||<unset>|aux.*panel|panel:100:raw,aux:50:raw
+ranked||gpu||lcd:100:platform,gpu:80:raw
+preset-kept|panel|panel||panel:100:raw,aux:50:raw
+preset-missing|no-such-device|<unset>|no-such-device|panel:100:raw
+preset-dark|webcam0|<unset>|webcam0|webcam0:0:raw
+CASES
+
+  # 8. an unknown flag fails closed instead of launching a half-configured session.
+  out="$(launcher_run '' --frobnicate 2>&1)"
+  rc=$?
+  [ "$rc" -ne 0 ] || problems+=("--frobnicate exited $rc instead of refusing")
+  printf '%s' "$out" | grep -qF 'usage: bash scripts/start-session.sh' ||
+    problems+=("the unknown flag printed no usage line")
+
+  # 9. no $XDG_RUNTIME_DIR — absent or empty — means no session directory, in either branch. The shape
+  # this exists to catch is a guard that reports and does not stop: `die` inside a command substitution
+  # ends the subshell, the script carries on with an empty path, and every "$SESSION_DIR/..." below
+  # names the root of the filesystem instead. The shims on PATH hold the argv the launcher asked for,
+  # so the verdict comes from that command and not from whether / happens to be writable.
+  for state in unset empty; do
+    for row in --stamp launch; do
+      mkdir -p "$LAUNCH_RT/cattinum"
+      printf 'sentinel\n' >"$LAUNCH_RT/cattinum/hypr.sig"
+      if [ "$row" = "--stamp" ]; then
+        out="$(launcher_run_no_rt "$state" --stamp)"
+      else
+        out="$(launcher_run_no_rt "$state")"
+      fi
+      rc=$?
+      launcher_reap_log
+      [ "$rc" -ne 0 ] || problems+=("XDG_RUNTIME_DIR $state, $row: exited $rc instead of refusing")
+      printf '%s' "$out" | grep -qF 'XDG_RUNTIME_DIR' ||
+        problems+=("XDG_RUNTIME_DIR $state, $row: stopped without naming the variable: $(printf '%s' "$out" | head -1)")
+      grep -qE '^(core|hyprland)' "$LAUNCH_LOG" &&
+        problems+=("XDG_RUNTIME_DIR $state, $row: spawned a stub anyway: $(head -1 "$LAUNCH_LOG")")
+      [ -s "$LAUNCH_GUARDLOG" ] &&
+        problems+=("XDG_RUNTIME_DIR $state, $row: asked the shell for $(head -1 "$LAUNCH_GUARDLOG" | tr '\t' ' ')")
+      [ "$(cat "$LAUNCH_RT/cattinum/hypr.sig" 2>/dev/null)" = "sentinel" ] ||
+        problems+=("XDG_RUNTIME_DIR $state, $row: wrote hypr.sig after refusing")
+    done
+  done
+
+  daemon_cleanup
+  if [ ${#problems[@]} -gt 0 ]; then
+    printf '%s\n' "${problems[@]}"
+    return 1
+  fi
+  printf 'launcher: stub on PATH proven by /proc argv, hypr.sig stamped+refused+cleared before handoff, handoff argv recorded, SIGTERM teardown reaps the daemon and removes the runtime dir, pidfile trusted by argv both ways, backlight resolved, unknown flag refused, absent or empty XDG_RUNTIME_DIR refused in both branches with no create/delete argv recorded\n'
+  return 0
+}
+
+check_launcher_handoff() {
+  check_launcher_handoff_impl .
+}
+
 # One throwaway crate per cargo break fixture, with the repo root's siblings so the
 # path-dependent tests of the real crate still pass inside it.
 break_clone_crate() {
@@ -1059,7 +1435,7 @@ add_spec "Core IPC + lifecycle" "IPC client" "T009" check_unimplemented
 add_spec "Core IPC + lifecycle" "telemetry" "T016" check_unimplemented
 
 add_spec "OSD sources" "OSD sources" "T008" check_unimplemented
-add_spec "OSD sources" "launcher handoff" "T007" check_unimplemented
+add_spec "OSD sources" "launcher handoff" "T007" check_launcher_handoff
 
 add_spec "QML parameters + view clauses" "QML parameters" "T008" check_unimplemented
 add_spec "QML parameters + view clauses" "view clauses" "T008" check_unimplemented
@@ -1082,7 +1458,7 @@ break_supported() {
     cargo-fmt|cargo-clippy|cargo-test) return 0 ;;
     "render byte-stable"|generated-in-sync|"theme check") return 0 ;;
     hyprland-verify-config|"terminal trio"|fonts-vietnamese) return 0 ;;
-    "daemon lifecycle") return 0 ;;
+    "daemon lifecycle"|"launcher handoff") return 0 ;;
   esac
   return 1
 }
@@ -1200,6 +1576,76 @@ break_eval() {
             sed -i 's#match Err::<UnixStream, io::Error>(io::Error::from(io::ErrorKind::ConnectionRefused)) {#match UnixStream::connect(path) {#' "$crate/src/server.rs"
             ;;
         esac
+        if [ "$rc" -eq 0 ]; then
+          missed="$missed $fault"
+        else
+          printf '%s -> %s\n' "$fault" "$(printf '%s' "$out" | head -1)"
+        fi
+      done
+      if [ -n "$missed" ]; then
+        printf 'the row stayed green with%s planted\n' "$missed"
+        return 0
+      fi
+      return 1
+      ;;
+    "launcher handoff")
+      local fake="$OUT/break/launcher-root" missed="" fault rc out
+      for fault in pidfile-argv stale-sig-unlink stamp-guard session-dir-guard; do
+        # A fresh copy per fault: these plants delete lines, so restoring them by sed would be a
+        # second edit worth testing rather than simply putting the file back.
+        rm -rf -- "$fake"
+        mkdir -p "$fake/scripts" "$fake/hypr"
+        cp "$ROOT/scripts/start-session.sh" "$fake/scripts/start-session.sh"
+        cp "$ROOT/hypr/hyprland.lua" "$fake/hypr/hyprland.lua"
+        case "$fault" in
+          pidfile-argv)
+            sed -i 's#pid_is_our_daemon "$pid" || return 1#kill -0 "$pid" 2>/dev/null || return 1#' "$fake/scripts/start-session.sh"
+            grep -q 'kill -0 "$pid"' "$fake/scripts/start-session.sh" || {
+              printf 'the fixture did not reach the pidfile trust rule\n'
+              return 1
+            }
+            ;;
+          stale-sig-unlink)
+            sed -i '/^session_dir_set && rm -f -- "\$SESSION_DIR\/hypr\.sig"$/d' "$fake/scripts/start-session.sh"
+            grep -qF 'session_dir_set && rm -f -- "$SESSION_DIR/hypr.sig"' "$fake/scripts/start-session.sh" && {
+              printf 'the fixture did not reach the pre-handoff signature unlink\n'
+              return 1
+            }
+            ;;
+          stamp-guard)
+            sed -i '/refusing to write an unsafe signature/d; /refusing to stamp it/d' "$fake/scripts/start-session.sh"
+            grep -qE 'unsafe signature|refusing to stamp it' "$fake/scripts/start-session.sh" && {
+              printf 'the fixture did not reach the signature guard\n'
+              return 1
+            }
+            ;;
+          session-dir-guard)
+            # Every layer of the guard goes, not just the caller: any one of them left standing still makes
+            # the refusal correct, so the row would rightly stay green and say nothing about this fault.
+            sed -i 's#^SESSION_DIR="$(ensure_session_dir)" || exit 1$#SESSION_DIR="$(ensure_session_dir)"#' "$fake/scripts/start-session.sh"
+            sed -i '/^\[ -n "$SESSION_DIR" \] || die/d' "$fake/scripts/start-session.sh"
+            sed -i 's#^  \[ -n "${SESSION_DIR:-}" \]$#  :#' "$fake/scripts/start-session.sh"
+            sed -i 's#^  \[ -n "$1" \] || return 1$#  :#' "$fake/scripts/start-session.sh"
+            grep -qF 'SESSION_DIR="$(ensure_session_dir)" || exit 1' "$fake/scripts/start-session.sh" && {
+              printf 'the fixture did not reach the session-directory guard\n'
+              return 1
+            }
+            grep -qF '[ -n "$SESSION_DIR" ] || die' "$fake/scripts/start-session.sh" && {
+              printf 'the fixture left the caller emptiness check standing\n'
+              return 1
+            }
+            grep -qF '[ -n "${SESSION_DIR:-}" ]' "$fake/scripts/start-session.sh" && {
+              printf 'the fixture did not reach the empty-path writers\n'
+              return 1
+            }
+            grep -qF '[ -n "$1" ] || return 1' "$fake/scripts/start-session.sh" && {
+              printf 'the fixture did not reach the atomic writer\n'
+              return 1
+            }
+            ;;
+        esac
+        out="$(check_launcher_handoff_impl "$fake" 2>&1)"
+        rc=$?
         if [ "$rc" -eq 0 ]; then
           missed="$missed $fault"
         else
