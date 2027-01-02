@@ -42,7 +42,6 @@ QtObject {
     readonly property color success: "#a6e3a1" // green
     readonly property color surface: "#313244" // surface0
     readonly property color surface_alt: "#45475a" // surface1
-    readonly property color text: "#cdd6f4" // text
     readonly property color text_dim: "#a6adc8" // subtext0
     readonly property color warning: "#fab387" // peach
 

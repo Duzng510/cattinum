@@ -232,10 +232,10 @@ fn the_qml_output_carries_every_palette_entry_and_role() {
     }
     for (role, name) in &theme.semantic {
         let hex = &theme.palette[name];
+        // A role that names its own palette entry is carried by the palette line itself, so the
+        // assertion asks for the declaration rather than the annotated one.
         assert!(
-            qml.contains(&format!(
-                "readonly property color {role}: \"{hex}\" // {name}"
-            )),
+            qml.contains(&format!("readonly property color {role}: \"{hex}\"")),
             "Theme.qml is missing semantic role {role}"
         );
     }
@@ -243,6 +243,37 @@ fn the_qml_output_carries_every_palette_entry_and_role() {
         "readonly property string uiFont: \"{}\"",
         theme.font.ui
     )));
+}
+
+#[test]
+fn the_qml_output_declares_each_property_once() {
+    let theme = loaded_theme();
+    let qml = render::outputs(&theme)
+        .expect("render")
+        .remove("quickshell/theme/Theme.qml")
+        .expect("qml output");
+    // Qt reports a repeated property name in one QtObject and lets the later binding win, which
+    // makes the palette block and the role block disagree in silence.
+    let mut names: Vec<&str> = Vec::new();
+    for line in qml.lines() {
+        for prefix in [
+            "    readonly property color ",
+            "    readonly property string ",
+            "    readonly property int ",
+        ] {
+            if let Some(rest) = line.strip_prefix(prefix) {
+                names.push(rest.split(':').next().unwrap_or(""));
+            }
+        }
+    }
+    let total = names.len();
+    names.sort_unstable();
+    names.dedup();
+    assert_eq!(
+        total,
+        names.len(),
+        "Theme.qml declares a property name more than once"
+    );
 }
 
 #[test]

@@ -287,6 +287,12 @@ fn qml(theme: &Theme) -> Result<String, ThemeError> {
                 "semantic.{role} points at palette entry '{name}' which does not exist"
             ))
         })?;
+        // A role that points at the palette entry of the same name is already declared above. Writing
+        // it twice puts two properties with one name in a single QtObject: Qt keeps the later binding
+        // and only the linter says so.
+        if role == name {
+            continue;
+        }
         lines.push(format!(
             "    readonly property color {role}: \"{hex}\" // {name}"
         ));
