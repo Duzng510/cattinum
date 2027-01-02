@@ -98,7 +98,7 @@ bootstrap: refusing the batch: nothing linked, no backup taken, the manifest is 
 
 **Nothing was ever linked on this machine.** The `--apply` above ran in a sandbox `$HOME` under `tools/out/`; the live `$XDG_CONFIG_HOME/hypr` belongs to the session in use and stays untouched until the owner runs the installer themselves.
 
-**CI:** the row is grep, hash and `env -i` over a staged copy — no cargo, no `qmllint`, no daemon, no session — so it runs for real on the `verify` job rather than skipping there.
+**CI:** the row is grep, hash and `env -i` over a staged copy — no cargo, no `qmllint`, no daemon, no session — so it runs for real on the `verify` job rather than skipping there. Measured on this PR's own job, which logs the row's PASS line verbatim and ends `GATE: PASS (27 pass, 9 skip)` against this host's `32 pass, 4 skip`; the five-row delta is the tooling-only set (`hyprland-verify-config`, `terminal trio`, `fonts-vietnamese`, `OSD sources`' qmllint half, and `singleton names`' `qmltestrunner`) that §217 requires to print `SKIP` rather than `FAIL`.
 
 ## Yellow-light choices
 
