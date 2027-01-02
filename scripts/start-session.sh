@@ -44,6 +44,13 @@ while [ $# -gt 0 ]; do
   esac
 done
 
+# A `die` inside a command substitution only ends that subshell, so the resolve is guarded twice: the
+# caller refuses its exit status, and every writer below refuses an empty path anyway. Without both, a
+# refusal turns `rm -f -- "$SESSION_DIR/hypr.sig"` into an unlink at the filesystem root.
+session_dir_set() {
+  [ -n "${SESSION_DIR:-}" ]
+}
+
 # The daemon refuses to guess this path (core/src/env.rs), so the launcher must not either.
 session_dir() {
   local root="${XDG_RUNTIME_DIR:-}"
@@ -89,6 +96,7 @@ ensure_session_dir() {
 
 write_atomic() { # $1 = directory, $2 = file name, $3 = content
   local tmp
+  [ -n "$1" ] || return 1
   umask 077
   tmp="$(mktemp "$1/.${2}.XXXXXX")" || return 1
   if printf '%s\n' "$3" >"$tmp"; then
@@ -226,6 +234,7 @@ pid_is_our_daemon() { # $1 = pid
 
 recorded_daemon_pid() {
   local pid
+  session_dir_set || return 1
   [ -f "$SESSION_DIR/core.pid" ] || return 1
   pid="$(cat "$SESSION_DIR/core.pid" 2>/dev/null)" || return 1
   pid="${pid%$'\n'*}"
@@ -240,6 +249,7 @@ ensure_daemon() {
     return 0
   fi
   DAEMON_PID=""
+  session_dir_set || die 'refusing to start a daemon whose pidfile has nowhere to live'
   [ -e "$SESSION_DIR/core.pid" ] && rm -f -- "$SESSION_DIR/core.pid"
   "$DAEMON_BIN" daemon >/dev/null 2>&1 &
   DAEMON_PID=$!
@@ -266,12 +276,14 @@ teardown() {
   stop_daemon
   # Only the files this script creates go: core.sock belongs to the daemon, and a blind rm -rf
   # would delete whatever a later row put next to them.
+  session_dir_set || return 0
   rm -f -- "$SESSION_DIR/core.pid" "$SESSION_DIR/hypr.sig"
   rmdir -- "$SESSION_DIR" 2>/dev/null
 }
 
 stamp_session() {
   local sig
+  session_dir_set || die 'refusing to stamp into an unclaimed session directory'
   sig="${HYPRLAND_INSTANCE_SIGNATURE:-}"
   case "$sig" in
     '') die "HYPRLAND_INSTANCE_SIGNATURE is empty: refusing to write an unsafe signature" ;;
@@ -280,7 +292,8 @@ stamp_session() {
   write_atomic "$SESSION_DIR" hypr.sig "$sig" || die "cannot write $SESSION_DIR/hypr.sig"
 }
 
-SESSION_DIR="$(ensure_session_dir)"
+SESSION_DIR="$(ensure_session_dir)" || exit 1
+[ -n "$SESSION_DIR" ] || die 'the session directory came back empty'
 
 if [ "$STAMP" -eq 1 ]; then
   stamp_session
@@ -295,7 +308,7 @@ ensure_daemon
 
 # A signature left by a crashed session must not survive into a new one: it would let a reload be
 # aimed at an instance that is already gone.
-rm -f -- "$SESSION_DIR/hypr.sig"
+session_dir_set && rm -f -- "$SESSION_DIR/hypr.sig"
 
 LAUNCH_BIN="$(command -v start-hyprland 2>/dev/null)" ||
   die 'start-hyprland is not on PATH'
