@@ -11,8 +11,8 @@ Registry from `docs/SPEC.md` §6: one row per task, one branch per row, one PR p
 | T005 | `docs/architecture.md`, `docs/keybinds.md` (Vietnamese), ADR 0001–0003 + 0006 (§6) | DONE | PR #5 |
 | T006 | `docs/ipc-protocol.md` (before any widget) + daemon `core/` (§6) | DONE | PR #6 |
 | T007 | `scripts/start-session.sh` (§6) | DONE | PR #7 |
-| T008 | `quickshell/bar/Bar.qml`, `osd/Osd.qml` (§6) | DOING | PR #8 |
-| T009 | `quickshell/services/CoreClient.qml` (§6) | TODO | |
+| T008 | `quickshell/bar/Bar.qml`, `osd/Osd.qml` (§6) | DONE | PR #8 |
+| T009 | `quickshell/services/CoreClient.qml` (§6) | DOING | |
 | T010 | `quickshell/state/Ui.qml` (§6) | TODO | |
 | T011 | `quickshell/notifications/Notifications.qml` + D-Bus listener (§6) | TODO | |
 | T012 | `scripts/bootstrap.sh` + `scripts/rollback.sh` + manifest + conflict guard (§6) | TODO | |
