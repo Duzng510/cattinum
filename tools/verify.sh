@@ -902,6 +902,27 @@ daemon_start() {
   daemon_wait "$1"
 }
 
+# The built cattinum-core, cached in DAEMON_BIN so two rows share one compile. On failure the reason is
+# printed where the path would be, so a caller can pass it straight through as its own detail line.
+daemon_binary() {
+  local crate="${1:-core}" out bin
+  if [ -n "$DAEMON_BIN" ] && [ -x "$DAEMON_BIN" ]; then
+    printf '%s\n' "$DAEMON_BIN"
+    return 0
+  fi
+  out="$(cargo build --manifest-path "$crate/Cargo.toml" --message-format=json 2>&1)" || {
+    printf 'the daemon binary does not build:\n%s\n' "$(printf '%s\n' "$out" | strip_root | grep -E '^error' | head -3)"
+    return 1
+  }
+  bin="$(printf '%s\n' "$out" | sed -n 's|.*"executable":"\([^"]*/cattinum-core\)".*|\1|p' | tail -1)"
+  if [ ! -x "$bin" ]; then
+    printf 'cargo built but reported no cattinum-core executable\n'
+    return 1
+  fi
+  DAEMON_BIN="$bin"
+  printf '%s\n' "$bin"
+}
+
 daemon_cleanup() {
   local p
   for p in $(jobs -p); do
@@ -914,15 +935,11 @@ check_daemon_lifecycle_impl() {
   local crate="${1:-core}" out bin rc field pid problems=()
 
   require_cargo || return 1
-  out="$(cargo build --manifest-path "$crate/Cargo.toml" --message-format=json 2>&1)" || {
-    printf 'the daemon binary does not build:\n%s\n' "$(printf '%s\n' "$out" | strip_root | grep -E '^error' | head -3)"
+  bin="$(daemon_binary "$crate")" || {
+    printf '%s\n' "$bin"
     return 1
   }
-  bin="$(printf '%s\n' "$out" | sed -n 's|.*"executable":"\([^"]*/cattinum-core\)".*|\1|p' | tail -1)"
-  if [ ! -x "$bin" ]; then
-    printf 'cargo built but reported no cattinum-core executable\n'
-    return 1
-  fi
+  # The helper runs in a substitution, so its own cache assignment would be lost here.
   DAEMON_BIN="$bin"
   DAEMON_RT="$ROOT/$DAEMON_SB/runtime"
   DAEMON_SOCK="$DAEMON_RT/cattinum/core.sock"
@@ -1540,7 +1557,7 @@ qml_implicit_params() { # $@ = files; prints every handler body reading an impli
 }
 
 check_osd_sources_impl() {
-  local root="${1:-.}" lint types shim f hits problems=() n hex reserved dup primed
+  local root="${1:-.}" lint types shim f hits problems=() n hex dup primed
   lint="$(qml_lint_bin)" || { printf 'no Qt6 qmllint on this host\n'; return 2; }
   types="$(dirname "$(dirname "$(readlink -f "$lint")")")/qml"
   [ -f "$types/Quickshell/quickshell-core.qmltypes" ] || { printf 'QuickShell installed type info absent\n'; return 2; }
@@ -1594,23 +1611,8 @@ check_osd_sources_impl() {
   n="$(grep -rlE 'repeat:[[:space:]]*true' "${hw[@]}" 2>/dev/null | wc -l)"
   [ "$n" -eq 0 ] || problems+=("a repeating timer (periodic wake-up in QML, §5) in $n file(s)")
 
-  # Reserved frame names may not be read or written before the row that produces them. Comments are
-  # stripped first: this row is about code that emits a frame, and the files have to be allowed to say
-  # which names are reserved and why.
-  reserved="$(awk '
-    { line = $0; sub(/\/\/.*/, "", line)
-      if (line ~ /(^|[^A-Za-z0-9_])(subscribe|set_profile)([^A-Za-z0-9_]|$)/) printf "%s:%d ", FILENAME, FNR }
-  ' "${hw[@]}" 2>/dev/null)"
-  [ -z "$reserved" ] || problems+=("Reserved IPC name in code at $reserved")
-
-  # Every request string in the client has to be a name the protocol document answers.
-  local reqs
-  reqs="$(grep -rhoE '"type": *"[a-z_]+"' "$root/quickshell/services/CoreClient.qml" 2>/dev/null \
-    | sed -E 's/.*"([a-z_]+)"$/\1/' | sort -u)"
-  for f in $reqs; do
-    case "$f" in hello|snapshot) ;; *) problems+=("CoreClient sends a request type the protocol doc does not answer: $f") ;; esac
-  done
-  [ -n "$reqs" ] || problems+=("CoreClient.qml sends no request the protocol doc can be checked against")
+  # The frame vocabulary — Reserved names and the request set — is graded by the `IPC client` row, which
+  # owns CoreClient.qml; this row stays on the widget sources that feed the OSD.
 
   # Colours come from the generated palette only. An inline hex is a colour the theme source does not
   # know about, and the profile switch would leave it behind.
@@ -1621,7 +1623,7 @@ check_osd_sources_impl() {
     printf '%s\n' "${problems[@]}"
     return 1
   fi
-  printf 'osd sources: %d QML files clean under qmllint, Pipewire sink+source and both backlight attributes watched, baseline guard before the single Ui.showOsd call site, no shell subprocess, no repeating timer, no Reserved frame name, no request outside the protocol doc, no inline colour\n' "${#files[@]}"
+  printf 'osd sources: %d QML files clean under qmllint, Pipewire sink+source and both backlight attributes watched, baseline guard before the single Ui.showOsd call site, no shell subprocess, no repeating timer, no inline colour\n' "${#files[@]}"
   return 0
 }
 
@@ -1700,6 +1702,398 @@ check_view_clauses() {
   check_view_clauses_impl .
 }
 
+# ---- T009: the IPC client measured against the contract, not against itself ----
+#
+# SPEC §243 accepts this row when the frames "khớp docs/ipc-protocol.md, không tự định nghĩa lại", and
+# §273 names what it must catch: each side inventing its own frame is trial-and-error again. Every
+# expectation below is therefore *read out of* one of the three artifacts — the document, the Rust schema
+# that answers, the QML that asks — and compared against the other two, and the frames the extraction
+# assembles then go through a daemon that is not this file. Nothing here hardcodes a frame name, a field,
+# an error code or the socket suffix: a rename on one side reddens the row, and a rename on all three
+# still has to survive the round trip. QML cannot be executed on this host (QuickShell ships static
+# linktargets only, so no runner can import Quickshell.Io), which is why the client is graded as source
+# and the daemon as a live process rather than two programs talking to each other.
+IPC_DOC="docs/ipc-protocol.md"
+IPC_QML="quickshell/services/CoreClient.qml"
+IPC_RS="core/src/protocol.rs"
+IPC_ENV_RS="core/src/env.rs"
+
+ipc_flat() { printf '[%s]' "$(printf '%s\n' "$1" | grep -v '^$' | tr '\n' ' ' | sed 's/ $//')"; }
+
+ipc_section() { # $1 = file, $2 = heading text; that section's body
+  awk -v h="## $2" 'index($0, h) == 1 { on = 1; next } /^## / { on = 0 } on' "$1"
+}
+
+ipc_table_rows() { # stdin = markdown; the body rows of the first table, so a header cell cannot count
+  awk '/^\| --- /{ on = 1; next } on && /^\|/ { print } on && !/^\|/ { on = 0 }'
+}
+
+ipc_doc_requests() { # the Requests table's names
+  ipc_section "$1" Requests | grep -oE '^\| `\{"type":"[a-z_]+"' | grep -oE '"[a-z_]+"$' | tr -d '"' | sort -u
+}
+
+ipc_doc_request_keys() { # the keys the first Requests row serialises
+  ipc_section "$1" Requests | grep -m1 -E '^\| `\{"type":"' | grep -oE '"[a-z_]+":' | tr -d '":' | sort -u
+}
+
+ipc_doc_reply_kinds() { # the objects that may sit inside "reply"
+  ipc_section "$1" Replies | grep -oE '"reply":\{"[a-z_]+"' | sed -E 's/.*\{"//' | tr -d '"' | sort -u
+}
+
+ipc_doc_envelope() { # the reply envelope's keys, in the order the prose writes them
+  ipc_section "$1" Replies | grep -m1 -oE '^`\{"type":"reply".*' | grep -oE '"[a-z_]+":' | tr -d '":'
+}
+
+ipc_doc_fields() { # one "name presence" line per row of the Replies field table
+  ipc_section "$1" Replies | grep -E '^\| `[a-z_]+` \| (both|hello|snapshot) \|' \
+    | sed -E 's/^\| `([a-z_]+)` \| ([a-z]+) \|.*/\1 \2/'
+}
+
+ipc_doc_field_row() { # $1 = file, $2 = field; the raw row, kept for its qualifier prose
+  grep -m1 -E "^\| \`$2\` \|" "$1"
+}
+
+ipc_doc_codes() { # the Errors table's codes
+  ipc_section "$1" Errors | ipc_table_rows | grep -oE '^\| `[a-z_]+` \|' | sed -E 's/^\| `([a-z_]+)`.*/\1/' | sort -u
+}
+
+ipc_doc_reserved() { # the names the document parks in Reserved
+  grep -m1 'live in \*Reserved\*' "$1" | sed 's/ live in.*//' | grep -oE '`[a-z_]+`' | tr -d '`'
+}
+
+ipc_doc_socket() { # the socket path's suffix below $XDG_RUNTIME_DIR
+  ipc_section "$1" Transport | grep -oE '\$XDG_RUNTIME_DIR/[a-z_./]+' | head -1 | sed 's|^\$XDG_RUNTIME_DIR/||'
+}
+
+ipc_rs_requests() { # Request::kind's arms are the names the daemon accepts
+  awk '/pub fn kind\(&self\)/,/^    \}$/' "$1" | grep -oE '=> "[a-z_]+"' | sed -E 's/=> "//; s/"//' | sort -u
+}
+
+ipc_rs_codes() { # Reject::code's arms are the codes it can emit
+  awk '/fn code\(self\)/,/^    \}$/' "$1" | grep -oE '=> "[a-z_]+"' | sed -E 's/=> "//; s/"//' | sort -u
+}
+
+ipc_rs_kinds() { # Body's variants, lowercased the way #[serde(rename_all = "snake_case")] does
+  awk '/^enum Body/,/^}$/' "$1" | grep -oE '^    [A-Z][A-Za-z]* \{' | sed -E 's/^    //; s/ \{//; s/^./\l&/' | sort -u
+}
+
+ipc_rs_fields() { # $1 = protocol.rs, $2 = Body variant in wire case; the emitted field names
+  # Scoped to the Body enum: Request carries the same variant names on one line each, and an unscoped
+  # scan stops at the first closing brace and reports no fields at all.
+  awk -v v="$2" '
+    BEGIN { cap = toupper(substr(v, 1, 1)) substr(v, 2) }
+    /^enum Body/,/^}/ {
+      if (index($0, "    " cap " {") == 1) { on = 1; next }
+      if (on && /^[ \t]*\}/) exit
+      if (on && $0 ~ /^[ \t]+[a-z_]+:/) { name = $1; sub(/:/, "", name); print name }
+    }
+  ' "$1"
+}
+
+ipc_rs_socket() { # the path the daemon binds, from the two constants that compose it
+  local app sock
+  app="$(grep -m1 -oE 'pub const APP_DIR: &str = "[^"]+"' "$1" | sed -E 's/.*"([^"]+)"/\1/')"
+  sock="$(grep -m1 -oE 'pub const SOCKET_NAME: &str = "[^"]+"' "$1" | sed -E 's/.*"([^"]+)"/\1/')"
+  [ -n "$app" ] && [ -n "$sock" ] || return 1
+  printf '%s/%s\n' "$app" "$sock"
+}
+
+ipc_rs_number() { # $1 = file, $2 = const; a literal or a product of literals, nothing else
+  local rhs
+  rhs="$(grep -m1 -oE "pub const $2: [a-zA-Z0-9_]+ = [^;]+;" "$1" | sed -E 's/.* = ([^;]+);/\1/')"
+  printf '%s' "$rhs" | grep -qE '^ *[0-9]+([ */()+-]+[0-9]+)* *$' || return 1
+  printf '%s\n' "$((rhs))"
+}
+
+ipc_qml_requests() { # the names this client puts on the wire
+  grep -oE 'send\(\{ *"type": *"[a-z_]+"' "$1" | grep -oE '"[a-z_]+"$' | tr -d '"' | sort -u
+}
+
+ipc_qml_keys() { # the request object's keys, in the order the client serialises them
+  grep -m1 'JSON.stringify(' "$1" | grep -oE '"[a-z_]+":' | tr -d '":'
+}
+
+ipc_qml_envelope() { # which envelope keys the client reads back
+  grep -oE 'frame\.[a-z_]+' "$1" | sed 's/^frame\.//' | sort -u
+}
+
+ipc_qml_kinds() { # which reply bodies the client branches on
+  grep -oE 'frame\.reply\.[a-z_]+' "$1" | sed 's/^frame\.reply\.//' | grep -v '^$' | sort -u
+}
+
+ipc_qml_reads() { # every "<kind>.<field>" the client dereferences
+  grep -oE 'frame\.reply\.[a-z_]+\.[a-z_]+' "$1" | sed 's|^frame\.reply\.||' | sort -u
+}
+
+ipc_qml_protocol_pin() {
+  grep -m1 -oE 'expectedProtocol: *[0-9]+' "$1" | grep -oE '[0-9]+'
+}
+
+ipc_qml_socket() { # the literal suffix the client appends to the runtime dir
+  grep -m1 -oE '"/[a-z_./]+\.sock"' "$1" | tr -d '"' | sed 's|^/||'
+}
+
+set_eq() { # $1 $2 = newline lists compared as sets
+  [ "$(printf '%s\n' "$1" | grep -v '^$' | sort -u)" = "$(printf '%s\n' "$2" | grep -v '^$' | sort -u)" ]
+}
+
+ipc_minus() { # $1 = list, $2 = names to drop
+  local drop name
+  drop="$(printf '%s\n' "$2" | grep -v '^$' || true)"
+  while read -r name; do
+    [ -n "$name" ] || continue
+    printf '%s\n' "$drop" | grep -qx "$name" || printf '%s\n' "$name"
+  done <<EOF
+$1
+EOF
+}
+
+ipc_frame() { # $1 = key order, $2 = id, $3 = type; one NDJSON request line in the client's own shape
+  local key out='{'
+  for key in $1; do
+    case "$key" in
+      id) out="$out\"id\":$2," ;;
+      type) out="$out\"type\":\"$3\"," ;;
+      *) return 1 ;;
+    esac
+  done
+  printf '%s}\n' "${out%,}"
+}
+
+ipc_reserved_hits() { # $1 = root, stdin = Reserved names; file:line for a use in hand-written QML
+  local names
+  names="$(paste -sd'|' || true)"
+  [ -n "$names" ] || return 0
+  # Comments are stripped: the files are allowed to say which names are reserved and why. This is the
+  # scan T008 carried, moved here by the owner's ruling because AGENTS.md keys a step to the row that
+  # owns the artifact, and the frame vocabulary is this row's contract rather than a widget's.
+  find "$1/quickshell" -name '*.qml' -not -path "$1/quickshell/theme/*" -print0 2>/dev/null \
+    | xargs -0 awk -v n="$names" '
+        { line = $0; sub(/\/\/.*/, "", line)
+          if (line ~ "(^|[^A-Za-z0-9_])(" n ")([^A-Za-z0-9_]|$)") printf "%s:%d ", FILENAME, FNR }
+      ' 2>/dev/null | sed "s|$1/||g"
+}
+
+check_ipc_client_impl() {
+  local root="${1:-.}" problems=() f
+  local doc="$root/$IPC_DOC" qml="$root/$IPC_QML" rs="$root/$IPC_RS" envrs="$root/$IPC_ENV_RS"
+  for f in "$doc" "$qml" "$rs" "$envrs"; do
+    [ -f "$f" ] || problems+=("missing $f")
+  done
+
+  local dreq rreq qreq dkind rkind qkind denv qenv dkeys qkeys codes rcodes
+  dreq="$(ipc_doc_requests "$doc")"
+  rreq="$(ipc_rs_requests "$rs")"
+  qreq="$(ipc_qml_requests "$qml")"
+  dkind="$(ipc_doc_reply_kinds "$doc")"
+  rkind="$(ipc_rs_kinds "$rs")"
+  qkind="$(ipc_qml_kinds "$qml")"
+  denv="$(ipc_doc_envelope "$doc")"
+  qenv="$(ipc_qml_envelope "$qml")"
+  dkeys="$(ipc_doc_request_keys "$doc")"
+  qkeys="$(ipc_qml_keys "$qml")"
+  codes="$(ipc_doc_codes "$doc")"
+  rcodes="$(ipc_rs_codes "$rs")"
+  # An empty extraction would make the set comparisons below vacuously true, so every list has to be
+  # non-empty on its own before any of them is compared to another.
+  local label
+  for label in "the Requests table:$dreq" "Request::kind:$rreq" "CoreClient's send calls:$qreq" \
+    "the Replies examples:$dkind" "enum Body:$rkind" "CoreClient's branches:$qkind" \
+    "the envelope prose:$denv" "CoreClient's frame reads:$qenv" \
+    "the request keys in the table:$dkeys" "the keys CoreClient serialises:$qkeys" \
+    "the Errors table:$codes" "Reject::code:$rcodes"; do
+    [ -n "${label#*:}" ] || problems+=("${label%%:*} yielded nothing, so the row would grade nothing")
+  done
+
+  set_eq "$rreq" "$dreq" || problems+=("protocol.rs answers $(ipc_flat "$rreq") but $IPC_DOC's Requests table lists $(ipc_flat "$dreq")")
+  set_eq "$qreq" "$dreq" || problems+=("$IPC_QML sends $(ipc_flat "$qreq") but $IPC_DOC's Requests table lists $(ipc_flat "$dreq")")
+  set_eq "$rkind" "$dkind" || problems+=("protocol.rs emits reply kinds $(ipc_flat "$rkind") but $IPC_DOC shows $(ipc_flat "$dkind")")
+  set_eq "$qkind" "$dkind" || problems+=("$IPC_QML branches on $(ipc_flat "$qkind") but $IPC_DOC shows $(ipc_flat "$dkind")")
+  set_eq "$rcodes" "$codes" || problems+=("protocol.rs can emit $(ipc_flat "$rcodes") but $IPC_DOC's Errors table lists $(ipc_flat "$codes")")
+  set_eq "$(printf '%s\n' "$denv")" "$(printf '%s\n' "$qenv")" \
+    || problems+=("$IPC_QML reads envelope keys $(ipc_flat "$qenv") but $IPC_DOC describes $(ipc_flat "$denv")")
+  # JSON key order is not part of the contract — the daemon looks names up — so only the set is graded.
+  set_eq "$dkeys" "$qkeys" \
+    || problems+=("$IPC_QML serialises request keys $(ipc_flat "$qkeys") but $IPC_DOC's table shows $(ipc_flat "$dkeys")")
+
+  # The socket path: §273 forbids a client that re-derives it, so the suffix has to be the document's and
+  # the daemon's own, anchored on the runtime dir rather than an absolute path baked into QML.
+  local dpath rpath qpath
+  dpath="$(ipc_doc_socket "$doc")"
+  rpath="$(ipc_rs_socket "$envrs")"
+  qpath="$(ipc_qml_socket "$qml")"
+  for label in "the $IPC_DOC Transport table:$dpath" "the constants in $IPC_ENV_RS:$rpath" "the client literal:$qpath"; do
+    [ -n "${label#*:}" ] || problems+=("${label%%:*} gave no socket suffix, so §273's rule would go unmeasured")
+  done
+  [ -z "$dpath" ] || [ -z "$rpath" ] || [ "$dpath" = "$rpath" ] \
+    || problems+=("$IPC_DOC says the socket is $dpath but env.rs composes $rpath")
+  [ -z "$dpath" ] || [ -z "$qpath" ] || [ "$qpath" = "$dpath" ] \
+    || problems+=("$IPC_QML concatenates $qpath but $IPC_DOC says $dpath")
+  grep -qF 'XDG_RUNTIME_DIR' "$qml" || problems+=("$IPC_QML does not anchor the socket on XDG_RUNTIME_DIR")
+  # One home for the name: outside env.rs only comments may spell it out.
+  local hardcoded
+  hardcoded="$(grep -rnF 'core.sock' "$root/core/src" 2>/dev/null | grep -vF '/env.rs:' \
+    | grep -vE ':[0-9]+: *(//|///|\*)' | cut -d: -f1-2 | tr '\n' ' ')"
+  [ -z "$hardcoded" ] || problems+=("a Rust file outside env.rs hardcodes the socket name at $hardcoded")
+
+  # The protocol pin: a client that trusts whatever revision answers it has nothing to check, so the
+  # number has to exist in the source and equal protocol::PROTOCOL.
+  local pin rproto
+  pin="$(ipc_qml_protocol_pin "$qml")"
+  rproto="$(ipc_rs_number "$rs" PROTOCOL)"
+  [ -n "$pin" ] || problems+=("$IPC_QML pins no expectedProtocol, so a daemon on another revision would be interpreted")
+  [ -n "$rproto" ] || problems+=("$IPC_RS exposes no numeric PROTOCOL for the pin to be checked against")
+  [ -n "$pin" ] && [ -n "$rproto" ] && [ "$pin" != "$rproto" ] \
+    && problems+=("the client expects protocol $pin while protocol::PROTOCOL is $rproto")
+
+  # The id echo: without a pending-request table a stray or torn line could declare the daemon alive.
+  grep -qE 'waiting\[frame\.id\]' "$qml" \
+    || problems+=("$IPC_QML accepts a reply without matching its id against a request it sent")
+  # …and the release has to precede the reply dispatch, because the document's error shape echoes an id
+  # as well and carries no reply body at all.
+  local release answer
+  release="$(grep -n -m1 'delete root\.waiting\[frame\.id\]' "$qml" | cut -d: -f1)"
+  answer="$(grep -nE 'frame\.reply\.[a-z_]' "$qml" | head -1 | cut -d: -f1)"
+  [ -n "$release" ] || problems+=("$IPC_QML never releases a pending id, so every request would leak one")
+  [ -n "$answer" ] || problems+=("$IPC_QML reads no reply body, so the release order could not be measured")
+  if [ -n "$release" ] && [ -n "$answer" ] && [ "$release" -gt "$answer" ]; then
+    problems+=("a pending id is released only after the reply bodies are dispatched, so an error answer strands it")
+  fi
+
+  # Reserved names belong to rows that do not exist yet.
+  local reserved hits name
+  reserved="$(ipc_doc_reserved "$doc")"
+  [ -n "$reserved" ] || problems+=("$IPC_DOC lists no Reserved name, so the scan has nothing to guard")
+  hits="$(printf '%s\n' $reserved | ipc_reserved_hits "$root")"
+  [ -z "$hits" ] || problems+=("a Reserved frame name is used in code at $hits")
+  for name in $reserved; do
+    printf '%s\n' "$dreq" | grep -qx "$name" \
+      && problems+=("$IPC_DOC parks $name in Reserved while its Requests table answers it: the scan would be self-contradictory")
+  done
+
+  # Fields: the document's table, the Rust schema and the client's dereferences must agree. The
+  # qualifier prose ("absent in stdio mode") is read out of the row rather than hardcoded here.
+  local hfields="" sfields="" sansent="" name present row
+  while read -r name present; do
+    [ -n "$name" ] || continue
+    case "$present" in
+      both) hfields="$hfields$name"$'\n'; sfields="$sfields$name"$'\n' ;;
+      hello) hfields="$hfields$name"$'\n' ;;
+      snapshot) sfields="$sfields$name"$'\n' ;;
+      *) problems+=("the Replies table gives $name a presence the row cannot interpret: $present") ;;
+    esac
+    row="$(ipc_doc_field_row "$doc" "$name")"
+    case "$row" in *'absent in stdio mode'*) sansent="$sansent$name"$'\n' ;; esac
+  done < <(ipc_doc_fields "$doc")
+  [ -n "$hfields" ] || problems+=("the Replies table yielded no fields, so the round trip would assert nothing")
+  local kind fields want have reads
+  for kind in $dkind; do
+    case "$kind" in
+      hello) fields="$hfields" ;;
+      *) fields="$sfields" ;;
+    esac
+    want="$(ipc_rs_fields "$rs" "$kind")"
+    have="$(printf '%s\n' "$fields" | grep -v '^$' | sort -u)"
+    set_eq "$want" "$have" \
+      || problems+=("$IPC_DOC declares the $kind reply carries $(ipc_flat "$have") but $IPC_RS emits $(ipc_flat "$want")")
+  done
+  reads="$(ipc_qml_reads "$qml")"
+  [ -n "$reads" ] || problems+=("$IPC_QML dereferences no reply field, so the field checks would grade nothing")
+  local n2
+  while read -r n2; do
+    [ -n "$n2" ] || continue
+    kind="${n2%%.*}"
+    name="${n2#*.}"
+    case "$kind" in
+      hello) fields="$hfields" ;;
+      *) fields="$sfields" ;;
+    esac
+    printf '%s\n' "$fields" | grep -qx "$name" \
+      || problems+=("the client reads $kind.$name, which $IPC_DOC does not declare for that reply")
+    printf '%s\n' "$(ipc_rs_fields "$rs" "$kind")" | grep -qx "$name" \
+      || problems+=("the client reads $kind.$name, which $IPC_RS never emits")
+  done < <(printf '%s\n' "$reads")
+
+  # The live half: frames assembled from the document's names in the client's own key order, answered by
+  # the built binary. That is what separates a three-way grep match from a contract that works.
+  local bin maxframe
+  require_cargo || return 1
+  bin="$(daemon_binary)" || { printf '%s\n' "$bin"; return 1; }
+  maxframe="$(ipc_rs_number "$rs" MAX_FRAME_BYTES)"
+  [ -n "$maxframe" ] || problems+=("$IPC_RS exposes no numeric MAX_FRAME_BYTES, so the oversized frame cannot be sized")
+  [ ${#problems[@]} -eq 0 ] || { printf '%s\n' "${problems[@]}"; return 1; }
+
+  local sb="$OUT/ipc-client" ask out n=0 first bogus
+  rm -rf -- "$sb"
+  mkdir -p "$sb"
+  ask="$sb/ask.ndjson"
+  out="$sb/answers.ndjson"
+  : >"$ask"
+  for kind in $dreq; do
+    n=$((n + 1))
+    ipc_frame "$qkeys" "$n" "$kind" >>"$ask" \
+      || problems+=("the client serialises a request key no part of the contract names, so a frame could not be assembled")
+  done
+  first="$(printf '%s\n' "$dreq" | head -1)"
+  bogus="no-such-request-name"
+  printf '%s\n' "$dreq" | grep -qx "$bogus" \
+    && problems+=("the probe name for unknown_type is a real request, so that code could not be reproduced")
+  printf 'not json at all\n' >>"$ask"
+  printf '{"type":"%s","id":99}\n' "$bogus" >>"$ask"
+  {
+    printf '{"type":"'
+    head -c "$maxframe" /dev/zero | tr '\0' 'a'
+    printf '"}\n'
+  } >>"$ask"
+  # Last, so an answer to it is proof the bus survived the oversized frame instead of dropping the peer.
+  ipc_frame "$qkeys" "$((n + 1))" "$first" >>"$ask"
+  if ! timeout 30 "$bin" daemon --stdout <"$ask" >"$out" 2>"$sb/stderr.log"; then
+    problems+=("the daemon exited non-zero on contract frames (stderr: $(head -c 160 "$sb/stderr.log" | tr '\n' ' '))")
+  fi
+  local seen line code open_after
+  seen="$(grep -oE '"code":"[a-z_]+"' "$out" 2>/dev/null | sed -E 's/.*"([a-z_]+)"/\1/' | sort -u)"
+  for code in $codes; do
+    printf '%s\n' "$seen" | grep -qx "$code" \
+      || problems+=("the daemon never produced $code, which $IPC_DOC promises for an input this run sent")
+  done
+  for kind in $dkind; do
+    line="$(grep -m1 -F "\"reply\":{\"$kind\":" "$out" 2>/dev/null || true)"
+    [ -n "$line" ] || { problems+=("the live daemon sent no $kind reply"); continue; }
+    case "$kind" in
+      hello) fields="$hfields" ;;
+      *) fields="$(ipc_minus "$sfields" "$sansent")" ;;
+    esac
+    for name in $(printf '%s\n' "$fields" | grep -v '^$'); do
+      printf '%s' "$line" | grep -qF "\"$name\":" \
+        || problems+=("the live $kind reply omits $name, which $IPC_DOC says is present")
+    done
+    if [ "$kind" = "snapshot" ]; then
+      for name in $(printf '%s\n' "$sansent" | grep -v '^$'); do
+        printf '%s' "$line" | grep -qF "\"$name\":" \
+          && problems+=("the live stdio snapshot carries $name, which $IPC_DOC says is absent in stdio mode")
+      done
+    fi
+  done
+  open_after="$(grep -cF "\"reply\":{\"$first\":" "$out" 2>/dev/null || true)"
+  [ "${open_after:-0}" -ge 2 ] \
+    || problems+=("the daemon stopped answering after an oversized frame, but $IPC_DOC says the connection stays open")
+
+  if [ ${#problems[@]} -gt 0 ]; then
+    printf '%s\n' "${problems[@]}"
+    return 1
+  fi
+  printf 'ipc client: %d request names, %d reply kinds and %d error codes agree across %s, %s and %s; %d envelope keys and %d request keys pinned to the prose; live daemon answered both kinds with every field the doc declares, reproduced all %d codes, refused a %s-byte frame and kept the bus open; client reads only declared fields and releases a pending id before it dispatches a body; socket suffix %s shared by doc, env.rs and client; protocol pin %s equals protocol::PROTOCOL; no Reserved name in code\n' \
+    "$(printf '%s\n' "$dreq" | wc -l | tr -d ' ')" "$(printf '%s\n' "$dkind" | wc -l | tr -d ' ')" \
+    "$(printf '%s\n' "$codes" | wc -l | tr -d ' ')" "$IPC_DOC" "$IPC_RS" "$IPC_QML" \
+    "$(printf '%s\n' "$denv" | wc -l | tr -d ' ')" "$(printf '%s\n' "$dkeys" | wc -l | tr -d ' ')" \
+    "$(printf '%s\n' "$codes" | wc -l | tr -d ' ')" "$maxframe" "$qpath" "$pin"
+  return 0
+}
+
+check_ipc_client() {
+  check_ipc_client_impl .
+}
+
 # ---- spec table ----
 
 SPEC_GROUP=()
@@ -1738,7 +2132,7 @@ add_spec "Rust · theme · host tools" "terminal trio" "T004" check_terminal_tri
 add_spec "Rust · theme · host tools" "fonts-vietnamese" "T004" check_fonts_vietnamese
 
 add_spec "Core IPC + lifecycle" "daemon lifecycle" "T006" check_daemon_lifecycle
-add_spec "Core IPC + lifecycle" "IPC client" "T009" check_unimplemented
+add_spec "Core IPC + lifecycle" "IPC client" "T009" check_ipc_client
 add_spec "Core IPC + lifecycle" "telemetry" "T016" check_unimplemented
 
 add_spec "OSD sources" "OSD sources" "T008" check_osd_sources
@@ -1765,7 +2159,7 @@ break_supported() {
     cargo-fmt|cargo-clippy|cargo-test) return 0 ;;
     "render byte-stable"|generated-in-sync|"theme check") return 0 ;;
     hyprland-verify-config|"terminal trio"|fonts-vietnamese) return 0 ;;
-    "daemon lifecycle"|"launcher handoff") return 0 ;;
+    "daemon lifecycle"|"launcher handoff"|"IPC client") return 0 ;;
     "OSD sources"|"QML parameters"|"view clauses") return 0 ;;
   esac
   return 1
@@ -1972,7 +2366,7 @@ break_eval() {
         return 1
       fi
       local fake="$OUT/break/qml-root" missed="" fault rc out
-      for fault in bad-member no-prime hex-colour reserved-frame; do
+      for fault in bad-member no-prime hex-colour; do
         # A fresh copy per fault: these plants edit the shipped widgets, and the row lints the tree it is
         # given, so the copy is the restore.
         rm -rf -- "$fake"
@@ -2004,6 +2398,81 @@ break_eval() {
               return 1
             }
             ;;
+        esac
+        out="$(check_osd_sources_impl "$fake" 2>&1)"
+        rc=$?
+        if [ "$rc" -eq 0 ]; then
+          missed="$missed $fault"
+        else
+          printf '%s -> %s\n' "$fault" "$(printf '%s' "$out" | head -1)"
+        fi
+      done
+      if [ -n "$missed" ]; then
+        printf 'the row stayed green with%s planted\n' "$missed"
+        return 0
+      fi
+      return 1
+      ;;
+    "IPC client")
+      local fake="$OUT/break/ipc-root" missed="" fault rc out
+      for fault in rename-request protocol-pin invented-field socket-literal doc-drift late-release reserved-frame; do
+        # A fresh copy per fault: every plant edits one of the three artifacts the row reads. The live
+        # round trip always runs the shipped binary, so it keeps measuring a daemon the plants never touch.
+        rm -rf -- "$fake"
+        mkdir -p "$fake/docs" "$fake/core"
+        cp -r quickshell "$fake/quickshell"
+        cp "$IPC_DOC" "$fake/$IPC_DOC"
+        cp -r core/src "$fake/core/src"
+        case "$fault" in
+          rename-request)
+            sed -i 's#"type": "snapshot" });#"type": "snapshots" });#' "$fake/$IPC_QML"
+            grep -qF '"snapshots"' "$fake/$IPC_QML" || {
+              printf 'the fixture did not rename the request the client sends\n'
+              return 1
+            }
+            ;;
+          protocol-pin)
+            sed -i 's#expectedProtocol: 1#expectedProtocol: 2#' "$fake/$IPC_QML"
+            grep -qF 'expectedProtocol: 2' "$fake/$IPC_QML" || {
+              printf 'the fixture did not move the protocol pin\n'
+              return 1
+            }
+            ;;
+          invented-field)
+            sed -i 's#root.snapshot = frame.reply.snapshot;#root.snapshot = frame.reply.snapshot; root.snapCpu = frame.reply.snapshot.cpu_percent;#' "$fake/$IPC_QML"
+            grep -qF 'snapshot.cpu_percent' "$fake/$IPC_QML" || {
+              printf 'the fixture did not add a field the contract never declares\n'
+              return 1
+            }
+            ;;
+          socket-literal)
+            sed -i 's#"/cattinum/core.sock"#"/cattinum/bar.sock"#' "$fake/$IPC_QML"
+            grep -qF '"/cattinum/bar.sock"' "$fake/$IPC_QML" || {
+              printf 'the fixture did not re-derive the socket path (§273)\n'
+              return 1
+            }
+            ;;
+          doc-drift)
+            # The document is a measured input, not a citation: a table row removed here has to be missed
+            # by the comparison, which is what proves the other five plants are reading a real source.
+            sed -i '/^| `{"type":"snapshot"/d' "$fake/$IPC_DOC"
+            grep -qF '"type":"snapshot"' "$fake/$IPC_DOC" && {
+              printf 'the fixture did not remove the request from the table\n'
+              return 1
+            }
+            ;;
+          late-release)
+            # The release moves inside the hello branch: an error answer then leaves its id pending, and
+            # the row has to notice the order rather than only the presence of the guard.
+            sed -i 's#        delete root.waiting\[frame.id\];##; s#        if (frame.reply.hello) {#        if (frame.reply.hello) {\n            delete root.waiting[frame.id];#' "$fake/$IPC_QML"
+            local rel ans
+            rel="$(grep -n -m1 'delete root\.waiting' "$fake/$IPC_QML" | cut -d: -f1)"
+            ans="$(grep -n -m1 'frame\.reply\.hello' "$fake/$IPC_QML" | cut -d: -f1)"
+            { [ -n "$rel" ] && [ -n "$ans" ] && [ "$rel" -gt "$ans" ]; } || {
+              printf 'the fixture did not move the id release behind the dispatch\n'
+              return 1
+            }
+            ;;
           reserved-frame)
             sed -i 's#return root.send({ "type": "snapshot" });#root.send({ "type": "subscribe" }); return root.send({ "type": "snapshot" });#' "$fake/quickshell/services/CoreClient.qml"
             grep -qF '"type": "subscribe"' "$fake/quickshell/services/CoreClient.qml" || {
@@ -2012,12 +2481,14 @@ break_eval() {
             }
             ;;
         esac
-        out="$(check_osd_sources_impl "$fake" 2>&1)"
+        out="$(check_ipc_client_impl "$fake" 2>&1)"
         rc=$?
         if [ "$rc" -eq 0 ]; then
           missed="$missed $fault"
         else
-          printf '%s -> %s\n' "$fault" "$(printf '%s' "$out" | head -1)"
+          # Two lines, not one: a plant here usually trips more than one comparison, and the row needs to
+          # show which guard it means (the Reserved plant also trips the name-set check).
+          printf '%s -> %s\n' "$fault" "$(printf '%s' "$out" | head -2 | tr '\n' ';' | sed 's/;$//')"
         fi
       done
       if [ -n "$missed" ]; then
