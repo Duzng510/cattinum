@@ -59,6 +59,8 @@ PASS | QML parameters + view clauses | view clauses | view clauses: 7 QML files 
 
 Each row's self-test is fixtures, not assertions about the repo: `QML parameters` writes a `data:` *declaration* (must pass — `data` is a legal default property of `Item`, and a raw regex flags every one), a handler reading `data` and one reading `mouse` (both must be caught), and a handler with a named parameter (must pass). `view clauses` writes one wrong shape (`delegate:` on an `Item`) and four right ones (`Repeater { model; delegate }`, `ListView { model; delegate; highlight }`, a clause inside a nested view, a brace-noise file). The clause count is 2 because `Bar.qml` now writes `delegate: Rectangle {` explicitly — the implicit form builds the same object tree but leaves the scanner nothing to attribute, and the row refuses a vacuous zero.
 
+**CI is not the same machine.** The runner prints `GATE: PASS (21 pass, 11 skip)`: `OSD sources` reads `SKIP (no Qt6 qmllint on this host)`, which §217 makes legal and which means the member-existence half of this row is graded **only on a host with QuickShell installed**. The two scanner rows have no such dependency and do run there — the log shows both their PASS literals — so what CI certifies about T008 is clause placement and handler discipline, and nothing about whether the QML names real library members. The other four skips on CI are the pre-existing host-tool ones (Hyprland, the terminal trio, the Vietnamese font family).
+
 ## Yellow-light choices
 
 - **`CoreClient` keeps the whole snapshot as one `var`.** Copying fields into declared properties would invent a surface the protocol doc has not agreed to; `refresh()` stores the reply and the only reader today is `daemonAlive`.
