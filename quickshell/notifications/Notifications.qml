@@ -159,6 +159,28 @@ PanelWindow {
                 width: implicitWidth
                 height: implicitHeight
                 radius: 8
+
+                // QuickShell 0.3.2 delivers `expireTimeout` and then never acts on it: a card asked to die
+                // in 3s sat there for 12s, tracked and untracked alike. A negative value is the freedesktop
+                // "server decides" sentinel a client leaves out, which is what 5000 stands for here, while
+                // 0 is an explicit request to stay and `resident` is one to survive any deadline.
+                readonly property int deadline: card.modelData && !card.modelData.resident ?
+                    (card.modelData.expireTimeout < 0 ? 5000 : card.modelData.expireTimeout) : 0
+
+                // One-shot, and it reads nothing when it fires: §208 bans the periodic wake-up, not the
+                // countdown of an event the bus already handed over. Both bindings follow the row, so a
+                // client that replaces the card re-arms it with the new timeout or disarms it with a zero.
+                Timer {
+                    id: expiry
+                    interval: card.deadline
+                    running: card.deadline > 0
+                    repeat: false
+                    onTriggered: {
+                        if (card.modelData)
+                            card.modelData.expire()
+                    }
+                }
+
                 color: CatPalette.crust
                 border.color: CatPalette.border
                 border.width: 1
