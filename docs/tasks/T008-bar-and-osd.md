@@ -38,7 +38,7 @@
 `--break "OSD sources"` — four plants, each on a fresh copy of `quickshell/` under `tools/out/break/qml-root/` (the plants edit the shipped widgets, so the copy is the restore):
 
 ```
-FAIL | OSD sources | OSD sources | bad-member -> Warning: …/qml-root/quickshell/shell.qml:27:21: Member "osdVisivle" not found on type "Ui" [missing-property] ; no-prime -> the baseline guard does not precede the card call site in Osd.qml ; hex-colour -> 1 inline hex colour(s) outside the generated palette ; reserved-frame -> Reserved IPC name in code at …/qml-root/quickshell/services/CoreClient.qml:37
+FAIL | OSD sources | OSD sources | bad-member -> Warning: …/qml-root/quickshell/shell.qml:39:21: Member "osdVisivle" not found on type "Ui" [missing-property] ; no-prime -> the baseline guard does not precede the card call site in Osd.qml ; hex-colour -> 1 inline hex colour(s) outside the generated palette ; reserved-frame -> Reserved IPC name in code at …/qml-root/quickshell/services/CoreClient.qml:37
 GATE: FAIL (1 check(s) failed, 24 pass, 7 skip)   exit 1
 ```
 
@@ -46,7 +46,7 @@ GATE: FAIL (1 check(s) failed, 24 pass, 7 skip)   exit 1
 
 ```
 FAIL | QML parameters + view clauses | QML parameters | repo QML: …/qml-param-root/quickshell/osd/Osd.qml:174: handler body reads an implicit Qt parameter
-FAIL | QML parameters + view clauses | view clauses | repo QML: …/qml-clause-root/quickshell/bar/Bar.qml:25: model clause on Column, which is not a view ; …/Bar.qml:27: delegate clause on Column, which is not a view
+FAIL | QML parameters + view clauses | view clauses | repo QML: …/qml-clause-root/quickshell/bar/Bar.qml:26: model clause on Column, which is not a view ; …/Bar.qml:28: delegate clause on Column, which is not a view
 ```
 
 The green run (exit `0`, 25 pass / 7 skip — the same 22/10 as T007 plus these three rows):
@@ -85,7 +85,7 @@ no pill      implicitHeight = 31
 old formula  uiFontSize*2 + padding*2 = 34
 ```
 
-With workspaces present the Positioner computes the same 34 the formula claimed, so `shell.qml:17 exclusiveZone: bar.implicitHeight` is unchanged where it matters. With none yet reported the honest answer is 31 (the clock cell is the tallest child), which is 3 px shorter than a formula that cannot see whether any pill exists — the bar would have asked Hyprland for a 34 px zone while showing a shorter one.
+With workspaces present the Positioner computes the same 34 the formula claimed, so `shell.qml:28 exclusiveZone: bar.implicitHeight` is unchanged where it matters. With none yet reported the honest answer is 31 (the clock cell is the tallest child), which is 3 px shorter than a formula that cannot see whether any pill exists — the bar would have asked Hyprland for a 34 px zone while showing a shorter one.
 
 Runs taken with the fix in the tree (`29 pass` is the same 28 that PR #10 closed with, plus this row):
 
@@ -139,6 +139,30 @@ The plant writes `singleton Palette 0.0 Palette.qml` into a `qmldir` copy under 
 **Boundary that stays.** The row proves the name is free against this host's Qt6 table; it does not prove a colour reaches the screen. QuickShell ships `linktarget` only, so that stays the owner's live run, and the check that closes it is the render itself: pills filled, bar text in the palette colours, no `Unable to assign` burst.
 
 **CI read.** The GitHub runner has no `qmltestrunner`, so the row prints `SKIP (no Qt6 qmltestrunner on this host)` there and `verify` passes at `GATE: PASS (25 pass, 10 skip)` against this host's `30 pass, 5 skip`. That makes `singleton names` the fifth tooling-only `SKIP` alongside the four §217 already names (`hyprland-verify-config`, `terminal trio`, `fonts-vietnamese`, `OSD sources`' `qmllint` half) — no row is lost between the machines, and the name law is certified only where Qt6 tooling is installed. This is the deliberate consequence of skipping rather than installing a package, and it is why the runner is not in `REQUIRED_BINS`.
+
+## After merge: the third defect only a live run could show (2027-01-02)
+
+The colours reached the screen and the bar was still wrong: three pills stacked inside a small box floating in the middle of the monitor. `hyprctl layers` for the owner's shell pid listed two surfaces at `910 570 100 100` on a 1920x1200 output — centred, not top-anchored, and 100x100.
+
+**Root cause: `anchors` is not a list.** QuickShell exports `anchors` as the value type `Anchors` with four `bool` members (`left`/`right`/`top`/`bottom`, `quickshell-window.qmltypes:17-20`). Both windows here were written `anchors: ["top", "left", "right"]`, which assigns a JS array to a value-type property: nothing is anchored, no error is raised, and an unanchored layer surface is centred by the compositor. The same block declared no `implicitWidth`/`implicitHeight`, and a QuickShell window with no implicit size keeps the Qt default **100x100** — which is exactly the box the bar was clipped into.
+
+**Why `qmllint` cannot catch either half.** The lint checks members against the installed type info, and it does see this tree's `PanelWindow`; but a list assigned to a value-type property is an assignment whose target type it does not model as an error, and a clause that was *never written* is not a wrong type — an absent `implicitHeight` produces no diagnostic because there is nothing to point at. Both faults are also invisible to every other row in this group: `positioner size` and `view clauses` read inner objects, `OSD sources` reads bindings, and the surfaces were constructed correctly. The only evidence was a live run plus `hyprctl layers`.
+
+**Fix, on `feat/t011-notifications` by owner ruling (bundle, same precedent as the `render.rs` and `CatPalette` fixes):** every list became the boolean form; the bar window takes `implicitWidth: 0` with both horizontal anchors, which is the full-width strip, and `implicitHeight: bar.implicitHeight` so the bar's `Row` content (pills, telemetry cells, clock) sizes the window rather than a second constant; `exclusiveZone` follows the same value, so the strip reserves its own height instead of the default. `Bar.qml` needed no change — a `Positioner` computes `implicitHeight` from its children plus padding, and `anchors.fill: parent` on the bar reads the window's size while the window reads the bar's implicit size, which is a one-way pair, not a binding loop. `Osd.qml` was checked and is clean: its root is an `Item`, it has no window of its own, and its `anchors.*` uses are the plain QtQuick attached properties on the card. The notification window took the same conversion and additionally binds both sizes to its own `Column` (`implicitWidth/implicitHeight: stack.*`) so a stack of cards can never be clipped, keeps `exclusiveZone: 0` so a card that appears pushes no window, and keeps `visible: root.live > 0` so an empty bus leaves no invisible surface eating clicks in the top-right corner. The bar gap is `topPadding` on that stack rather than the window's `margins.top`: `Margins` is exported with `isTypeOpaque: true`, so `margins.top` reads as `[missing-property]` under the lint while `padding` is part of the stack's own implicit height. Each window now names `WlrLayershell.namespace`, so the next `hyprctl layers` read is self-describing.
+
+**The new gate step is `window geometry`** — static on purpose, so CI runs it: an `awk` pass over every hand-written `quickshell/**/*.qml` reports (a) any `anchors:` written as a list, (b) any `PanelWindow`/`FloatingWindow` that does not declare `implicitWidth` and `implicitHeight` **at its own level**, and (c) any such window that sets `width`/`height` directly, which QuickShell 0.3.2 deprecates in favour of the implicit size. Depth tracking is what makes (b) and (c) honest: the notification card's own `height: body.implicitHeight + 20` is a legitimate child size and must not read as a window size. The row needs no new binary, so nothing joined `REQUIRED_BINS`.
+
+```
+PASS | QML parameters + view clauses | window geometry | window geometry: 8 QML file(s) and 3 window object(s), every window naming implicitWidth and implicitHeight at its own level, no anchors list, no direct window size
+GATE: PASS (31 pass, 5 skip)   exit 0
+
+FAIL | QML parameters + view clauses | window geometry | list-anchors -> …shell.qml:17: anchors written as a list, which anchors nothing (the type is four bools: anchors.top: true) ; no-implicit-size -> …shell.qml:14: PanelWindow declares no implicitHeight, so the surface keeps the 100x100 default ; deprecated-size -> …shell.qml:14: PanelWindow sets height directly; QuickShell sizes a window from its implicit size
+GATE: FAIL (1 check(s) failed, 30 pass, 5 skip)   exit 1
+```
+
+Three plants, each proven to land before the row runs, none inert: the first restores the exact shipped line (`anchors: ["top", "left", "right"]`), i.e. the plant is the incident; the second deletes one clause and leaves the file valid, which is the class of fault no type check can see; the third plants the deprecated form at a window's own level to prove the depth rule bites. The five neighbours that read the same files (`OSD sources`, `UI state`, `QML parameters`, `view clauses`, `positioner size`) plus `notification claim` were re-proven in the same tree and all still name their own guard.
+
+**Boundary that stays.** The row measures the clauses a window is given; it does not measure the geometry the compositor ends up with. That the strip is now 1920 wide, that the cards hang below the bar and that an empty notification window is really absent stays the owner's live check.
 
 ## Yellow-light choices
 

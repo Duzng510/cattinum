@@ -100,6 +100,7 @@ Still **chưa đo** (§8): `-- --config` reaching a real `start-hyprland`. The g
 ## Shell widgets (T008)
 
 `quickshell/shell.qml` is the config entry and stays in the repo: no row installs it into `$XDG_CONFIG_HOME`, and the rows that launch it (T018, T021) own the argv. Two widgets hang off it — a `PanelWindow` holding `bar/Bar.qml` and a `FloatingWindow` whose `visible` follows `state/Ui.qml`'s `osdShown` — plus `notifications/Notifications.qml` from T011, which brings its own window because whether it is visible depends on a bus answer that arrives after the config loads, and one `Connections { target: Hyprland }` that asks the daemon for a fresh snapshot when the focused workspace changes. `services/CoreClient.qml` and `state/Ui.qml` are singletons carried in early on the owner's ruling that this row ships the minimum bar and OSD need; T009 and T010 extend them, and neither gets to rename what `docs/ipc-protocol.md` fixes.
+Each of those windows writes its anchors as the value type's own booleans (`anchors.top: true`) and names `implicitWidth` and `implicitHeight` at its own level: QuickShell accepts a string list into `anchors` and anchors nothing with it, and a window with no implicit size keeps the toolkit's 100x100 default, so the geometry is graded statically by the `window geometry` row rather than left to a live run.
 
 Ownership, in the only directions the later rows may use:
 
