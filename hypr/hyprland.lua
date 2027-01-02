@@ -22,3 +22,21 @@ end
 require("config.appearance")
 require("config.animations")
 require("config.profiles." .. profile)
+
+-- The runtime signature is stamped from inside the session: the compositor is the one place
+-- $HYPRLAND_INSTANCE_SIGNATURE is known for certain, and scripts/start-session.sh owns that file.
+-- The guard is load-bearing, not defensive — `hl.exec_cmd` takes /bin/sh -c an empty string and
+-- reports it as a config error, and `hyprland --verify-config` parses this file and runs its exec
+-- commands with whatever signature the environment holds, which on CI is none (measured on 0.57.2).
+-- A reload re-stamps the same value, which is inert.
+local signature = os.getenv("HYPRLAND_INSTANCE_SIGNATURE")
+if signature ~= nil and signature ~= "" then
+    local entry = debug.getinfo(1, "S").source
+    local config_dir = entry:match("^@(.*)/[^/]*$")
+    local repo = config_dir and config_dir:match("^(.*)/[^/]*$")
+    local launcher = repo and repo .. "/scripts/start-session.sh"
+    -- POSIX single quotes cannot hold a ', so an unquotable path is skipped rather than split.
+    if launcher and not launcher:find("'", 1, true) then
+        hl.exec_cmd("bash '" .. launcher .. "' --stamp")
+    end
+end

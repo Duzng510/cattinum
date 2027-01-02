@@ -16,12 +16,13 @@ A new external read source gets a row here before any code reads it.
 
 | Source | Used for | Owner task |
 | --- | --- | --- |
-| `/sys/class/backlight/*` | OSD brightness device | T008 / T015 |
+| `/sys/class/backlight/*` | OSD brightness device | T007 / T008 / T015 |
 | `fc-list` — family presence (`:family=`) and Vietnamese coverage (`:lang=vi:family=`) | Vietnamese font coverage check | T004 |
 | `ghostty +validate-config`, `starship module directory`, `fastfetch --config` / `--list-modules` — the tools report on a repo file; each one also reads its own system facts (fastfetch: os-release, `/proc`, `/sys`) | terminal trio acceptance | T004 |
 | XDG variable resolution (`$XDG_PICTURES_DIR`, `$XDG_CONFIG_HOME`, `$XDG_RUNTIME_DIR`, `$XDG_STATE_HOME`) — path only, no file content | path resolution | T003 / T006 |
 | `$XDG_STATE_HOME/cattinum/profile` — file content, inside the state dir the shell itself owns | active profile name read by `hypr/hyprland.lua` | T003 |
-| `/proc/stat`, `/proc/meminfo`, `/proc/<pid>/cmdline` | baseline footprint and telemetry sampling | T016 / T023 |
+| `/proc/stat`, `/proc/meminfo`, `/proc/<pid>/cmdline` | pidfile trust by argv (T007), baseline footprint and telemetry sampling | T007 / T016 / T023 |
+| `$PATH` — name lookup of `cattinum-core` and `start-hyprland` only, no config or state read from there | session launch | T007 |
 
 Resolving an XDG path never grants reading content outside the repo and `$XDG_STATE_HOME/cattinum/`. Even read-only, never touch the live session's `hypr/`, `ghostty/`, `starship/` or `fastfetch/` configs.
 
@@ -31,10 +32,11 @@ Resolving an XDG path never grants reading content outside the repo and `$XDG_ST
 | --- | --- |
 | `$XDG_RUNTIME_DIR/cattinum/core.sock` | daemon: creates on start, removes on shutdown |
 | `$XDG_RUNTIME_DIR/cattinum/hypr.sig` | `scripts/start-session.sh` creates; `scripts/toggle-profile.sh` only reads and compares |
+| `$XDG_RUNTIME_DIR/cattinum/core.pid` | `scripts/start-session.sh` creates and removes; the daemon never writes it |
 | `$XDG_STATE_HOME/cattinum/` theme and profile state | theme generator and `scripts/toggle-profile.sh` |
 | `$XDG_STATE_HOME/cattinum/wallpaper-candidates`, picker counter | `scripts/set-wallpaper.sh` only |
 
-Teardown removes `$XDG_RUNTIME_DIR/cattinum/`. A crashed session leaves a stale `hypr.sig`, which simply does not match the next instance.
+Teardown removes `$XDG_RUNTIME_DIR/cattinum/`. A crashed session leaves a stale `hypr.sig`, which simply does not match the next instance; `scripts/start-session.sh` deletes it before the handoff so a reload can never be aimed at an instance that is already gone.
 
 ## Isolated testing
 
@@ -43,6 +45,7 @@ Teardown removes `$XDG_RUNTIME_DIR/cattinum/`. A crashed session leaves a stale 
 - `--break <row>` plants the row's fault under `tools/out/break/…`, runs the gate, requires `FAIL` on that row (`GATE: FAIL`, exit 1), then removes the fixtures.
 - Content scanners read `git ls-files` minus a closed exclusion list: `docs/SPEC.md` and `docs/HOUSE_RULES.md` (verbatim owner copies) and `tools/verify.sh` (the scanner's own source).
 - Session-dependent behavior is judged in sandboxes: fabricated `$HOME` for session entry (T021), a stub bus for autostart parity (T018), env + pidfile checks for the launcher handoff (T007).
+- `scripts/start-session.sh` runs under `env -i` with a fabricated `$HOME`, all four `$XDG_*` directories under `tools/out/launcher/`, and stub `cattinum-core` and `start-hyprland` in a `PATH` directory of its own. `--backlight-sysfs` is injected on every call, so the host's `/sys/class/backlight` is never opened and the row does not need a laptop; the daemon that comes up is the stub, and the row reads `/proc/<pid>/cmdline` back to prove which file actually ran. No live compositor is contacted — the handoff goes to a stub that blocks until the row signals it.
 - `hyprland --verify-config` runs against the repo's own `hypr/hyprland.lua` with `XDG_STATE_HOME` and `XDG_RUNTIME_DIR` aimed at `tools/out/`: it reads no live Hyprland config, never binds the running instance's socket, and writes nothing outside the sandbox.
 - The terminal trio probes run under `env -i` with a fabricated `$HOME` and all four `$XDG_*` directories under `tools/out/`, and the only files named on their command lines are repo paths: no `STARSHIP_CONFIG`, `FASTFETCH_CONFIG` or user ghostty config is inherited, and the terminal configs of the session in use are never opened. `fastfetch` still reads system facts on its own, which is why it appears in the read-source list above.
 - The Rust rows build inside the repo: `core/target/` for the real crate, a `tools/out/break/` clone for break fixtures. No cargo command in the gate writes outside those two directories.

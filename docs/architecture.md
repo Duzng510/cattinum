@@ -35,7 +35,8 @@ quickshell/    theme/Theme.qml (generated)
                planned: shell.qml · bar/ · controlcenter/ · osd/ · notifications/ · state/ · services/ · wallpaper/
 terminal/      ghostty/config · ghostty/profiles/*.conf · starship.toml · fastfetch/cattinum.jsonc (generated)
 theme/         catppuccin-mocha.toml          ← single source of truth for colour
-scripts/       (none yet) planned: start-session · terminal · toggle-profile · set-wallpaper · screenshot · bootstrap · rollback · install-session-entry · bench
+scripts/       start-session.sh (T007)
+               planned: terminal · toggle-profile · set-wallpaper · screenshot · bootstrap · rollback · install-session-entry · bench
 tools/         verify.sh · out/ (gitignored: fixtures, sandboxes, logs)
 docs/          SPEC · HOUSE_RULES · TASKS · architecture · keybinds · isolation-and-testing · ipc-protocol (T006) · benchmarks (T016) · adr/ · tasks/
 ```
@@ -63,6 +64,7 @@ The active profile is a fact on disk, read at config load:
 | `$XDG_STATE_HOME/cattinum/profile` | the generator and `scripts/toggle-profile.sh` (T022) | `hypr/hyprland.lua` (falls back to `beauty` on anything unreadable) |
 | `$XDG_RUNTIME_DIR/cattinum/hypr.sig` | `scripts/start-session.sh` (T007) — the only writer in a session's life | `scripts/toggle-profile.sh`, which **only compares** it and refuses to reload on a mismatch or a missing file |
 | `$XDG_RUNTIME_DIR/cattinum/core.sock` | the daemon (creates on start, removes on shutdown) | the shell's IPC client (T009) |
+| `$XDG_RUNTIME_DIR/cattinum/core.pid` | `scripts/start-session.sh` (T007) — writes on start, removes on teardown | `scripts/start-session.sh` only, and by argv, not by `kill -0` |
 | `$XDG_STATE_HOME/cattinum/wallpaper-candidates`, `picker` | `scripts/set-wallpaper.sh` (T019/T020) | `Wallpaper.qml`, `WallpaperPicker.qml` |
 
 A toggle is therefore: write the profile name, regenerate, reload Hyprland's config — no re-login (§0). The signature is what makes the reload safe: a stale `hypr.sig` from a crashed session simply does not match the next instance, so a reload is refused rather than aimed at whoever owns the socket today. Teardown removes `$XDG_RUNTIME_DIR/cattinum/`.
@@ -80,6 +82,18 @@ Repo-side only, still. Where these files are installed is undecided (`docs/SPEC.
 Event-driven, one JSON value per line over NDJSON: `cattinum-core daemon --stdout` speaks the bus on stdin/stdout, `cattinum-core daemon` serves the socket. Both are implemented in T006 — the binary is now `theme render` / `theme check` / `daemon`, and `docs/ipc-protocol.md` was written **before** any widget consumes it. The loop is a single-threaded `poll()` (ADR 0007), which is why `core/` carries `libc` and `signal-hook` next to the three crates §2 assumed; the frame grammar, the refusals and the readiness rules live there, not here.
 
 Shutdown order is fixed by §2: stop accepting → mark sources stopping → join the `/proc` and socket reader threads → close the socket → **remove `core.sock`** → exit, with no thread and no process left behind. SIGTERM and SIGINT take the same path. A blocked `poll()` releases on the signal itself (`EINTR`), so the stop is one step rather than a wake-up descriptor; the join step is a no-op until a row adds a thread. A stale socket is told apart from a live one by one `connect`, not by a sleep. Still **chưa đo**, and deliberately not given numbers here: the `/proc` sampler's interval and channel (T016), thread count once threads exist, and any timeout.
+
+## Session launcher and handoff (T007)
+
+`scripts/start-session.sh` is the only thing that starts a daemon and the only writer of the two runtime files, in this order: claim `$XDG_RUNTIME_DIR/cattinum/` (refusing a symlink, a foreign owner, or a group- or world-writable directory, then `chmod 700`), resolve the backlight, ensure one daemon, delete a stale signature, hand off.
+
+- **Binary resolution** — ADR 0006 left the priority order **chưa chốt**; the owner settled it in T007: the name on `$PATH` first, then the closed list `core/target/release/cattinum-core` → `core/target/debug/cattinum-core`, then stop and report. Nothing installs the binary onto `$PATH`; the gate's stub sits there on purpose, which is the same lookup with a different answer.
+- **`hypr.sig` is stamped from inside the session.** `hypr/hyprland.lua` calls the launcher with `--stamp` through `hl.exec_cmd`, because the compositor is the one place `$HYPRLAND_INSTANCE_SIGNATURE` is known for certain. The env guard is load-bearing, not defensive: `hyprland --verify-config` parses the same file and *does* run its exec queue, so with no signature in the environment (CI) an unguarded call would write an empty one. The write is atomic (temp file in the same directory, `umask 077`, then `mv`), and an empty or whitespace-containing signature is refused without touching the file that is already there.
+- **`core.pid` is provisional; the socket is the arbiter.** The pidfile names the process the launcher started, and a stale entry is trusted only when `/proc/<pid>/cmdline`'s `argv[0]` is the daemon binary — `kill -0` alone passes on a recycled pid. Whether a daemon is *serving* is `bind_fresh`'s `connect` probe (T006), never the pidfile.
+- **Lifecycle: background handoff, `wait`, then teardown.** `exec` would leave the daemon with no one to stop it, so the launcher stays alive to send `SIGTERM` when the session exits, then removes `core.pid`, `hypr.sig` and the directory. Cleanup is therefore not deferred to a later row.
+- **Backlight** follows §0 note 3 branch by branch: a preset is validated as a bare device name, candidates rank raw > platform > firmware, several names tied at the best rank leave the variable unset and log them, and no branch of it can abort a launch.
+
+Still **chưa đo** (§8): `-- --config` reaching a real `start-hyprland`. The gate row proves the launcher's own argv against a stub, so the handoff string is a thing to run once, not evidence that it was run.
 
 ## Module ownership (§2)
 
