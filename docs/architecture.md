@@ -99,7 +99,7 @@ Still **chưa đo** (§8): `-- --config` reaching a real `start-hyprland`. The g
 
 ## Shell widgets (T008)
 
-`quickshell/shell.qml` is the config entry and stays in the repo: no row installs it into `$XDG_CONFIG_HOME`, and the rows that launch it (T018, T021) own the argv. Two widgets hang off it — a `PanelWindow` holding `bar/Bar.qml` and a `FloatingWindow` whose `visible` follows `state/Ui.qml`'s `osdShown` — plus one `Connections { target: Hyprland }` that asks the daemon for a fresh snapshot when the focused workspace changes. `services/CoreClient.qml` and `state/Ui.qml` are singletons carried in early on the owner's ruling that this row ships the minimum bar and OSD need; T009 and T010 extend them, and neither gets to rename what `docs/ipc-protocol.md` fixes.
+`quickshell/shell.qml` is the config entry and stays in the repo: no row installs it into `$XDG_CONFIG_HOME`, and the rows that launch it (T018, T021) own the argv. Two widgets hang off it — a `PanelWindow` holding `bar/Bar.qml` and a `FloatingWindow` whose `visible` follows `state/Ui.qml`'s `osdShown` — plus `notifications/Notifications.qml` from T011, which brings its own window because whether it is visible depends on a bus answer that arrives after the config loads, and one `Connections { target: Hyprland }` that asks the daemon for a fresh snapshot when the focused workspace changes. `services/CoreClient.qml` and `state/Ui.qml` are singletons carried in early on the owner's ruling that this row ships the minimum bar and OSD need; T009 and T010 extend them, and neither gets to rename what `docs/ipc-protocol.md` fixes.
 
 Ownership, in the only directions the later rows may use:
 
@@ -109,6 +109,7 @@ Ownership, in the only directions the later rows may use:
 | `osd/Osd.qml` | the flash decision | `Pipewire.defaultAudioSink`/`defaultAudioSource`, two backlight `FileView`s, `CATTINUM_BACKLIGHT` | call `Ui.showOsd` for a first read or an unchanged value |
 | `services/CoreClient.qml` | the socket and the last reply | `hello`, `snapshot` | send a name the protocol doc has not agreed to |
 | `state/Ui.qml` | that a card was asked for | — | read a device |
+| `notifications/Notifications.qml` | the notification cards and the bus-name guard | `NotificationServer.trackedNotifications`, one `busctl` `ListNames` answer, `Palette.*` | construct the server before the ask answers, or claim a name the reply says is owned |
 
 The OSD is device-driven, not key-driven (ADR 0003): the card appears because a value changed, so a change made by a slider app or a hardware key flashes it just the same, and a missing tool or an unchanged value flashes nothing. The two halves of that rule are graded in `OSD sources` — the sources watched, and the baseline guard ordered before the `Ui.showOsd(` call site in `Osd.qml`. Counting that call site is not one of them: it belongs to `UI state`, the row that owns `state/Ui.qml`.
 
@@ -143,6 +144,27 @@ What it cannot prove is stated in the file rather than assumed: whether a runnin
 | resolvable | `pragma Singleton` plus `singleton Ui 0.0 Ui.qml` in `state/qmldir` | an unregistered singleton is an unresolved name at session start, which is a black screen and not a lint error |
 
 The row is grep-and-count over repo files, so it needs no host tool and runs on CI — unlike the `OSD sources` row it sits beside in the same group, whose `qmllint` half is host-only.
+
+## The notification guard (T011)
+
+`notifications/Notifications.qml` is the shell's notification surface, and it is also the only place in the shell that decides something by asking an outside process. §214 sets the rule and §245 closes the row: the shell may hold `org.freedesktop.Notifications`, but only if nobody else already does — yield and log, never replace the owner.
+
+QuickShell's `NotificationServer` takes the bus name for as long as the object exists, so the guard cannot be a flag on the server. It is a construction order:
+
+| Rule | Shape in the file | What the alternative would cost |
+| --- | --- | --- |
+| ask before owning | one `Process` runs `busctl --user --no-pager call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus ListNames`, by name, when the config loads | a shell that claims without asking is the second notification daemon on the session, which is the failure §214 names |
+| decide from the answer | `asked` → `ownerTaken` → `mayClaim`, in that order in the file, and the row checks the order | a guard that asks and never reads the reply defers nothing; the three states also keep "no answer" from meaning "free" |
+| whole tokens | a name counts as owned only as the quoted token `"$iface"`; no `indexOf`/`includes`/`startsWith` on the reply | `org.freedesktop.Notifications.Echo` would make the shell stand down in front of a server that is not there, and a bare equality never matches a real reply |
+| construction is the claim | `NotificationServer` appears once, inside a `Component` whose `Loader` is `active: root.mayClaim` | an object declared as a child of the window would have taken the name at config load, whatever the bus answered |
+| one name | `iface` is written once and the same string is recorded in `docs/tasks/T011-notifications.md` | two literals is two chances to disagree with the D-Bus spec, and §245 grades the name by grepping it |
+| no re-ask | no `Timer`, no `repeat: true`: the ask happens once per load | §5 bans a periodic wake-up in QML, and a name that changes hands mid-session is a reload's business |
+
+**The one named exception to the subprocess ban.** `OSD sources` forbids `Process {` in hand-written QML, because a spawn in the shell is a key route through a widget plus a process per event. Reading a D-Bus reply from QML has no other shape in QuickShell 0.3.2, so the ban now skips exactly one path by name (`notifications/Notifications.qml`) and `--break "OSD sources"` plants a `Process` in `bar/Bar.qml` to prove the exception is one file wide rather than a category. The exception is not a licence for the file to spawn freely: `notification claim` grades that single ask token by token and fails if it grows an ownership argument.
+
+The daemon is not involved. Notification state stays out of `docs/ipc-protocol.md`, so `core/` gains no dependency and no frame; if a later row wants the daemon to own the name instead, that is a new ADR, not a change here.
+
+`dbus-daemon` and `busctl` are not in §200's optional-tool list, which means a host (or a CI image) without them reads as `FAIL`, naming the two binaries — the row deliberately does not `SKIP` silently, and moving them into the optional list is an owner decision.
 
 ## Module ownership (§2)
 

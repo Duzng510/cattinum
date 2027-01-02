@@ -2,6 +2,7 @@ import QtQuick
 import Quickshell
 import Quickshell.Hyprland
 import "bar"
+import "notifications"
 import "osd"
 import "services"
 import "state"
@@ -32,6 +33,11 @@ ShellRoot {
         Osd {
             anchors.fill: parent
         }
+    }
+
+    // The notification surface owns its window, its bus guard and its own visibility, because all three
+    // depend on an answer that arrives after the config loads.
+    Notifications {
     }
 
     // One refresh per workspace switch, asked for by a compositor event. The alternative §5 forbids
