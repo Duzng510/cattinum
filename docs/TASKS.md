@@ -8,8 +8,8 @@ Registry from `docs/SPEC.md` §6: one row per task, one branch per row, one PR p
 | T002 | README §Licence + ADR 0004 — own PR; does not recreate `LICENSE` (§6) | DONE | PR #2 |
 | T003 | `theme/catppuccin-mocha.toml` + `core/Cargo.toml` + lockfile + `core/src/main.rs` + `core/src/render.rs` + modular `hypr/config/**`, two profiles (§6) | DONE | PR #3 |
 | T004 | `terminal/ghostty/`, `terminal/starship.toml`, `terminal/fastfetch/` + Vietnamese font coverage (§6) | DONE | PR #4 |
-| T005 | `docs/architecture.md`, `docs/keybinds.md` (Vietnamese), ADR 0001–0003 + 0006 (§6) | DOING | PR #5 |
-| T006 | `docs/ipc-protocol.md` (before any widget) + daemon `core/` (§6) | TODO | |
+| T005 | `docs/architecture.md`, `docs/keybinds.md` (Vietnamese), ADR 0001–0003 + 0006 (§6) | DONE | PR #5 |
+| T006 | `docs/ipc-protocol.md` (before any widget) + daemon `core/` (§6) | DOING | |
 | T007 | `scripts/start-session.sh` (§6) | TODO | |
 | T008 | `quickshell/bar/Bar.qml`, `osd/Osd.qml` (§6) | TODO | |
 | T009 | `quickshell/services/CoreClient.qml` (§6) | TODO | |
