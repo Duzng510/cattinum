@@ -14,7 +14,7 @@ Registry from `docs/SPEC.md` §6: one row per task, one branch per row, one PR p
 | T008 | `quickshell/bar/Bar.qml`, `osd/Osd.qml` (§6) | DONE | PR #8 |
 | T009 | `quickshell/services/CoreClient.qml` (§6) | DONE | PR #9 |
 | T010 | `quickshell/state/Ui.qml` (§6) | DONE | PR #10 |
-| T011 | `quickshell/notifications/Notifications.qml` + D-Bus listener (§6) | DONE | PR #11 |
+| T011 | `quickshell/notifications/Notifications.qml` + D-Bus listener (§6) | DONE | PR #11, #12 |
 | T012 | `scripts/bootstrap.sh` + `scripts/rollback.sh` + manifest + conflict guard (§6) | TODO | |
 | T013 | Full gate semantics audit on `tools/verify.sh` (§6) | TODO | |
 | T014 | `scripts/terminal.sh` (§6) | TODO | |
