@@ -19,7 +19,7 @@ A new external read source gets a row here before any code reads it.
 | `/sys/class/backlight/*` | OSD brightness device | T007 / T008 / T015 |
 | `fc-list` — family presence (`:family=`) and Vietnamese coverage (`:lang=vi:family=`) | Vietnamese font coverage check | T004 |
 | `ghostty +validate-config`, `starship module directory`, `fastfetch --config` / `--list-modules` — the tools report on a repo file; each one also reads its own system facts (fastfetch: os-release, `/proc`, `/sys`) | terminal trio acceptance | T004 |
-| XDG variable resolution (`$XDG_PICTURES_DIR`, `$XDG_CONFIG_HOME`, `$XDG_RUNTIME_DIR`, `$XDG_STATE_HOME`) — path only, no file content | path resolution | T003 / T006 |
+| XDG variable resolution (`$XDG_PICTURES_DIR`, `$XDG_CONFIG_HOME`, `$XDG_RUNTIME_DIR`, `$XDG_STATE_HOME`) — path only, no file content | path resolution | T003 / T006 / T012 |
 | `$XDG_STATE_HOME/cattinum/profile` — file content, inside the state dir the shell itself owns | active profile name read by `hypr/hyprland.lua` | T003 |
 | `/proc/stat`, `/proc/meminfo`, `/proc/<pid>/cmdline` | pidfile trust by argv (T007), baseline footprint and telemetry sampling | T007 / T016 / T023 |
 | `$PATH` — name lookup of `cattinum-core` and `start-hyprland` only, no config or state read from there | session launch | T007 |
@@ -40,6 +40,7 @@ Resolving an XDG path never grants reading content outside the repo and `$XDG_ST
 | `$XDG_RUNTIME_DIR/cattinum/hypr.sig` | `scripts/start-session.sh` creates; `scripts/toggle-profile.sh` only reads and compares |
 | `$XDG_RUNTIME_DIR/cattinum/core.pid` | `scripts/start-session.sh` creates and removes; the daemon never writes it |
 | `$XDG_STATE_HOME/cattinum/` theme and profile state | theme generator and `scripts/toggle-profile.sh` |
+| `$XDG_STATE_HOME/cattinum/bootstrap-manifest.tsv` | `scripts/bootstrap.sh` writes it and `scripts/rollback.sh` is the only remover; a link in `$HOME` exists because of one row here and nothing else |
 | `$XDG_STATE_HOME/cattinum/wallpaper-candidates`, picker counter | `scripts/set-wallpaper.sh` only |
 
 Teardown removes `$XDG_RUNTIME_DIR/cattinum/`. A crashed session leaves a stale `hypr.sig`, which simply does not match the next instance; `scripts/start-session.sh` deletes it before the handoff so a reload can never be aimed at an instance that is already gone.
@@ -67,11 +68,13 @@ Teardown removes `$XDG_RUNTIME_DIR/cattinum/`. A crashed session leaves a stale 
 
 - The `IPC client` row (T009) drives the same built `cattinum-core` in **stdio mode only**: the frames go in and out of a pipe, `core.sock` is never opened or created, and the only files written are `tools/out/ipc-client/ask.ndjson` and its answers. Measured, not assumed — a run with `XDG_RUNTIME_DIR` aimed at an empty directory replies correctly and leaves that directory uncreated, so stdio mode touches no runtime state. `--break "IPC client"` copies the three artifacts the row reads (`quickshell/`, the protocol doc, `core/src/`) into `tools/out/break/ipc-root/` and plants one fault per run; the live half of the row always runs the shipped binary, so a plant can never make the daemon agree with a tampered document.
 
+- The `bootstrap` row (T012) runs the two install scripts under `env -i` with only `PATH` and `HOME` set (one case adds an explicit `XDG_CONFIG_HOME`), against a fabricated `$HOME` under `tools/out/bootstrap/` that starts holding nothing but `.config/` and `.local/state/`. The live `$XDG_CONFIG_HOME/hypr` — the collision `docs/SPEC.md` §7 names — is never opened, and no `--apply` in the gate can reach it. The scripts run against a **staged copy** of the tree with a **stub** at `core/target/release/cattinum-core`: building the real daemon would put a command behind an owner named yes inside every gate run, and dropping a fake `cattinum-core` into the checkout's `core/target/` would let `scripts/start-session.sh` find it. `cmp -s` between the staged scripts and the tracked files is what keeps that stage honest, and the exit-3 refusal is measured in a second copy where the artifact genuinely does not exist. `sudo` and `git` are counting stubs placed first on `PATH`, and the row fails if their log holds a single line. `--break "bootstrap"` copies both scripts and the install table into `tools/out/break/bootstrap-root/` and plants one fault per run (a `sudo` link, a `git` call, a recursive `rm`, an undo by `checkout`, three plan-vs-table drifts, a dry run or status call that writes, a dropped artifact guard, an unlabelled or accepted conflict, an automatic backup, a timestamp in the manifest, a lost provenance, an adopted pair removed, a retargeted link removed, a missing script); each plant proves it landed and then has to name the guard it is there to trip.
+
 ## Rollback
 
 Two different things are called rollback:
 
-- `scripts/rollback.sh` (T012) undoes symlinks from the manifest: it removes only links this branch added to `$HOME` whose target still points inside the repo; a retargeted link is skipped; it never touches Git.
+- `scripts/rollback.sh` (T012) undoes symlinks from the manifest: it removes only links this branch added to `$HOME` whose target still points inside the repo. An `adopted` pair stays put with its row and a `0` exit — a link the repo inherited is not a failure to undo. A link the owner retargeted elsewhere, and a destination a real file or directory now occupies, both stay put too, but they keep their manifest row and cost a non-zero exit: an undo that reports success over work it could not reverse is the failure mode §7 calls out. It never touches Git.
 - Reverting a merged PR is `git revert` on the commit, or deleting files explicitly. `git checkout main -- paths` does not remove new files and is not a rollback.
 
 ## Gate model

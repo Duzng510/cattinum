@@ -196,6 +196,10 @@ Nothing is installed. Cutover is an explicit owner-run `scripts/bootstrap.sh --a
 | `quickshell/` · `terminal/ghostty/` · `terminal/starship.toml` · `terminal/fastfetch/` | — | **chưa chốt / chờ owner** |
 | `theme/catppuccin-mocha.toml` · `docs/**` | stay in the repo | yes, never symlinked |
 
+The table is measured input, not prose: the `bootstrap` gate row parses it for rows whose destination is an XDG path and whose decision is `yes`, and requires the plan in `scripts/bootstrap.sh` to carry exactly those pairs, in both directions. Settling a destination therefore means adding the `PLAN` line and the table row in the same PR — one without the other is a `FAIL`.
+
+`scripts/bootstrap.sh` records each pair it installs in `$XDG_STATE_HOME/cattinum/bootstrap-manifest.tsv`: a header comment line plus one tab-separated `state`, `source`, `destination` row per pair, no timestamp, so two applies of the same plan are byte-identical. The state is provenance, not health — `linked` means this repo created the link and `rollback.sh` may remove it, `adopted` means the link was already correct when this repo first looked and the undo leaves it alone. A hand-removed link recorded as `adopted` from an earlier run is re-earned as `linked` by the next apply.
+
 After adoption the write mode changes and is re-declared: from that row on, `theme render` and `toggle-profile.sh` are editing a live session, every command that writes outside the repo and `$XDG_STATE_HOME/cattinum/` is owner-run, and `bootstrap.sh --status` is printed first (§7).
 
 ## Aesthetic spec (§7)
