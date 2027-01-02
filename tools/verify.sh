@@ -132,7 +132,12 @@ find_empty_dirs() {
 # product never calls: `stat -c %a` grades the socket directory's mode, `sleep` is the only tick inside
 # `daemon_wait`, and `timeout` bounds both the stdio run and the second-daemon probe so a hung daemon
 # fails the row instead of the job. `daemon_wait` waits on a state the OS reports, never on a count.
-REQUIRED_BINS=(bash git cargo mktemp chmod grep sed awk find sort wc printf stat sleep timeout)
+# `cat`, `mv` and `rmdir` are here because the launcher row executes scripts/start-session.sh, whose
+# atomic write is `mktemp` + `mv`, whose pidfile trust reads `cat` and whose teardown ends in `rmdir`:
+# a host without one of them must read `required binary missing`, not a step failing for a reason that
+# points somewhere else. Other coreutils the gate calls (`cp cut env head mkdir rm tail tr`) stay
+# undeclared — this list names what absence is reported for, it is not a command inventory.
+REQUIRED_BINS=(bash git cargo mktemp chmod grep sed awk find sort wc printf stat sleep timeout cat mv rmdir)
 
 check_tooling_audit() {
   local missing=() b
@@ -1025,6 +1030,28 @@ LAUNCH_LOG=""
 LAUNCH_SIG=""
 LAUNCH_SYSFS=""
 LAUNCH_HYPRLAND="block"
+LAUNCH_GUARDBIN=""
+LAUNCH_GUARDLOG=""
+
+# The creating and destructive names, recorded and refused: a refusal to run a guard is only evidence
+# when the argv it would have used is captured. `/` is not expected to be unwritable — this row can run
+# as root — so the fault is graded on the command the launcher asked for, never on a permission error.
+launcher_guard_bin() { # $1 = directory
+  local name
+  mkdir -p "$1"
+  for name in mktemp rm rmdir; do
+    cat >"$1/$name" <<'GUARD'
+#!/usr/bin/env bash
+{
+  printf '%s' "${0##*/}"
+  for arg in "$@"; do printf '\t%s' "$arg"; done
+  printf '\n'
+} >>"$GUARD_LOG"
+exit 127
+GUARD
+    chmod 755 "$1/$name"
+  done
+}
 
 launcher_stub_core() { # $1 = path
   cat >"$1" <<'STUB'
@@ -1075,6 +1102,31 @@ launcher_run() { # $1 = preset CATTINUM_BACKLIGHT (empty to leave it unset), the
     --backlight-sysfs "$LAUNCH_SYSFS" "$@"
 }
 
+# The same launcher run with $XDG_RUNTIME_DIR taken away, and the argv-recording shims ahead of the
+# stubs on PATH: what this measures is the command the launcher asked the shell for, not the damage it
+# could do. $1 = "unset" or "empty", then the script arguments; stdout and stderr come back together.
+launcher_run_no_rt() {
+  local state="$1" rt=()
+  shift
+  [ "$state" = "empty" ] && rt=("XDG_RUNTIME_DIR=")
+  : >"$LAUNCH_GUARDLOG"
+  : >"$LAUNCH_LOG"
+  env -i "HOME=$LAUNCH_HOME" "PATH=$LAUNCH_GUARDBIN:$LAUNCH_STUB:/usr/bin:/bin" \
+    "XDG_CONFIG_HOME=$LAUNCH_CONFIG" "XDG_DATA_HOME=$LAUNCH_DATA" "XDG_STATE_HOME=$LAUNCH_STATE" \
+    ${rt[@]+"${rt[@]}"} "STUB_LOG=$LAUNCH_LOG" "STUB_HYPRLAND=block" \
+    "GUARD_LOG=$LAUNCH_GUARDLOG" "HYPRLAND_INSTANCE_SIGNATURE=$LAUNCH_SIG" \
+    timeout 10 bash "$LAUNCH_SCRIPT" --backlight-sysfs "$LAUNCH_SYSFS" "$@" 2>&1
+}
+
+# The stubs block by design, so a launcher that got past its guard has to be bounded, and whatever it
+# started has to be reaped by name: the row is judging the refusal, not inheriting a hung gate.
+launcher_reap_log() {
+  local pid
+  while IFS= read -r pid; do
+    [ -n "$pid" ] && daemon_live "$pid" && kill -KILL "$pid" 2>/dev/null
+  done < <(awk -F'\t' '$1=="core" || $1=="hyprland" {print $3}' "$LAUNCH_LOG")
+}
+
 # Bounded join, then reap: a bare `wait` on a child the launcher never stopped would hang the gate.
 launcher_join() { # $1 = pid; the exit status is the caller's $?
   local pid="$1" i
@@ -1096,10 +1148,13 @@ launcher_prepare() { # $1 = absolute repo root under test
   LAUNCH_STUB="$ROOT/$LAUNCH_SB/stubbin"
   LAUNCH_LOG="$ROOT/$LAUNCH_SB/stub.log"
   LAUNCH_SYSFS="$ROOT/$LAUNCH_SB/sysfs"
+  LAUNCH_GUARDBIN="$ROOT/$LAUNCH_SB/guardbin"
+  LAUNCH_GUARDLOG="$ROOT/$LAUNCH_SB/guard.log"
   LAUNCH_SIG="gate-sig-$$"
   rm -rf -- "$LAUNCH_SB"
   mkdir -p "$LAUNCH_HOME" "$LAUNCH_RT/cattinum" "$LAUNCH_STATE" "$LAUNCH_CONFIG" \
     "$LAUNCH_DATA" "$LAUNCH_STUB" "$LAUNCH_SYSFS"
+  launcher_guard_bin "$LAUNCH_GUARDBIN"
   launcher_stub_core "$LAUNCH_STUB/cattinum-core"
   launcher_stub_hyprland "$LAUNCH_STUB/start-hyprland"
   : >"$LAUNCH_LOG"
@@ -1141,7 +1196,7 @@ launcher_backlight() { # $1 = name, $2 = preset, $3 = expected, $4 = stderr patt
 }
 
 check_launcher_handoff_impl() {
-  local root="${1:-.}" repo_dir rowlabel want got out rc lpid dpid hpid problems=() row
+  local root="${1:-.}" repo_dir rowlabel want got out rc lpid dpid hpid state problems=() row
   local -a fields=()
   repo_dir="$(cd -- "$root" && pwd)"
   if [ ! -f "$repo_dir/scripts/start-session.sh" ]; then
@@ -1280,12 +1335,40 @@ CASES
   printf '%s' "$out" | grep -qF 'usage: bash scripts/start-session.sh' ||
     problems+=("the unknown flag printed no usage line")
 
+  # 9. no $XDG_RUNTIME_DIR — absent or empty — means no session directory, in either branch. The shape
+  # this exists to catch is a guard that reports and does not stop: `die` inside a command substitution
+  # ends the subshell, the script carries on with an empty path, and every "$SESSION_DIR/..." below
+  # names the root of the filesystem instead. The shims on PATH hold the argv the launcher asked for,
+  # so the verdict comes from that command and not from whether / happens to be writable.
+  for state in unset empty; do
+    for row in --stamp launch; do
+      mkdir -p "$LAUNCH_RT/cattinum"
+      printf 'sentinel\n' >"$LAUNCH_RT/cattinum/hypr.sig"
+      if [ "$row" = "--stamp" ]; then
+        out="$(launcher_run_no_rt "$state" --stamp)"
+      else
+        out="$(launcher_run_no_rt "$state")"
+      fi
+      rc=$?
+      launcher_reap_log
+      [ "$rc" -ne 0 ] || problems+=("XDG_RUNTIME_DIR $state, $row: exited $rc instead of refusing")
+      printf '%s' "$out" | grep -qF 'XDG_RUNTIME_DIR' ||
+        problems+=("XDG_RUNTIME_DIR $state, $row: stopped without naming the variable: $(printf '%s' "$out" | head -1)")
+      grep -qE '^(core|hyprland)' "$LAUNCH_LOG" &&
+        problems+=("XDG_RUNTIME_DIR $state, $row: spawned a stub anyway: $(head -1 "$LAUNCH_LOG")")
+      [ -s "$LAUNCH_GUARDLOG" ] &&
+        problems+=("XDG_RUNTIME_DIR $state, $row: asked the shell for $(head -1 "$LAUNCH_GUARDLOG" | tr '\t' ' ')")
+      [ "$(cat "$LAUNCH_RT/cattinum/hypr.sig" 2>/dev/null)" = "sentinel" ] ||
+        problems+=("XDG_RUNTIME_DIR $state, $row: wrote hypr.sig after refusing")
+    done
+  done
+
   daemon_cleanup
   if [ ${#problems[@]} -gt 0 ]; then
     printf '%s\n' "${problems[@]}"
     return 1
   fi
-  printf 'launcher: stub on PATH proven by /proc argv, hypr.sig stamped+refused+cleared before handoff, handoff argv recorded, SIGTERM teardown reaps the daemon and removes the runtime dir, pidfile trusted by argv both ways, backlight resolved, unknown flag refused\n'
+  printf 'launcher: stub on PATH proven by /proc argv, hypr.sig stamped+refused+cleared before handoff, handoff argv recorded, SIGTERM teardown reaps the daemon and removes the runtime dir, pidfile trusted by argv both ways, backlight resolved, unknown flag refused, absent or empty XDG_RUNTIME_DIR refused in both branches with no create/delete argv recorded\n'
   return 0
 }
 
@@ -1507,7 +1590,7 @@ break_eval() {
       ;;
     "launcher handoff")
       local fake="$OUT/break/launcher-root" missed="" fault rc out
-      for fault in pidfile-argv stale-sig-unlink stamp-guard; do
+      for fault in pidfile-argv stale-sig-unlink stamp-guard session-dir-guard; do
         # A fresh copy per fault: these plants delete lines, so restoring them by sed would be a
         # second edit worth testing rather than simply putting the file back.
         rm -rf -- "$fake"
@@ -1523,16 +1606,40 @@ break_eval() {
             }
             ;;
           stale-sig-unlink)
-            sed -i '/^rm -f -- "\$SESSION_DIR\/hypr\.sig"$/d' "$fake/scripts/start-session.sh"
-            grep -q '^rm -f -- "\$SESSION_DIR/hypr\.sig"$' "$fake/scripts/start-session.sh" && {
+            sed -i '/^session_dir_set && rm -f -- "\$SESSION_DIR\/hypr\.sig"$/d' "$fake/scripts/start-session.sh"
+            grep -qF 'session_dir_set && rm -f -- "$SESSION_DIR/hypr.sig"' "$fake/scripts/start-session.sh" && {
               printf 'the fixture did not reach the pre-handoff signature unlink\n'
               return 1
             }
             ;;
           stamp-guard)
             sed -i '/refusing to write an unsafe signature/d; /refusing to stamp it/d' "$fake/scripts/start-session.sh"
-            grep -q 'refusing to' "$fake/scripts/start-session.sh" && {
+            grep -qE 'unsafe signature|refusing to stamp it' "$fake/scripts/start-session.sh" && {
               printf 'the fixture did not reach the signature guard\n'
+              return 1
+            }
+            ;;
+          session-dir-guard)
+            # Every layer of the guard goes, not just the caller: any one of them left standing still makes
+            # the refusal correct, so the row would rightly stay green and say nothing about this fault.
+            sed -i 's#^SESSION_DIR="$(ensure_session_dir)" || exit 1$#SESSION_DIR="$(ensure_session_dir)"#' "$fake/scripts/start-session.sh"
+            sed -i '/^\[ -n "$SESSION_DIR" \] || die/d' "$fake/scripts/start-session.sh"
+            sed -i 's#^  \[ -n "${SESSION_DIR:-}" \]$#  :#' "$fake/scripts/start-session.sh"
+            sed -i 's#^  \[ -n "$1" \] || return 1$#  :#' "$fake/scripts/start-session.sh"
+            grep -qF 'SESSION_DIR="$(ensure_session_dir)" || exit 1' "$fake/scripts/start-session.sh" && {
+              printf 'the fixture did not reach the session-directory guard\n'
+              return 1
+            }
+            grep -qF '[ -n "$SESSION_DIR" ] || die' "$fake/scripts/start-session.sh" && {
+              printf 'the fixture left the caller emptiness check standing\n'
+              return 1
+            }
+            grep -qF '[ -n "${SESSION_DIR:-}" ]' "$fake/scripts/start-session.sh" && {
+              printf 'the fixture did not reach the empty-path writers\n'
+              return 1
+            }
+            grep -qF '[ -n "$1" ] || return 1' "$fake/scripts/start-session.sh" && {
+              printf 'the fixture did not reach the atomic writer\n'
               return 1
             }
             ;;
