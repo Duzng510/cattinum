@@ -128,7 +128,9 @@ find_empty_dirs() {
 
 # ---- Hygiene checks ----
 
-REQUIRED_BINS=(bash git cargo mktemp chmod grep sed awk find sort wc printf)
+# `stat`, `sleep` and `timeout` are needed by the daemon lifecycle row, which has to watch a real
+# process reach a real state. Nothing in the product depends on them.
+REQUIRED_BINS=(bash git cargo mktemp chmod grep sed awk find sort wc printf stat sleep timeout)
 
 check_tooling_audit() {
   local missing=() b
@@ -381,6 +383,7 @@ DOCS_MAP_ITEMS=(
   "docs/adr/0004-*|T002"
   "docs/adr/0005-*|T016"
   "docs/adr/0006-*|T005"
+  "docs/adr/0007-*|T006"
 )
 
 check_docs_map_impl() {
@@ -828,6 +831,162 @@ check_fonts_vietnamese() {
   check_fonts_vietnamese_impl .
 }
 
+# ---- Core IPC + lifecycle ----
+
+# The gate never opens `core.sock` itself: a client belongs to T009 and a socket client would be a new
+# read source. Liveness is proven by the daemon's own bind rule — a second start refuses while a
+# listener holds the name — and the frames over a socket connection are measured by `cargo-test`.
+DAEMON_SB="tools/out/daemon"
+DAEMON_BIN=""
+DAEMON_RT=""
+DAEMON_SOCK=""
+DAEMON_LAST_PID=""
+DAEMON_TICKS=100
+
+# Bounded, not polling: the harness waits for a state only the OS reports (a socket exists, a child
+# exited) and gives up with a FAIL after DAEMON_TICKS. Product code still must not poll.
+daemon_wait() {
+  local i
+  for ((i = 0; i < DAEMON_TICKS; i++)); do
+    eval "$1" && return 0
+    sleep 0.05
+  done
+  return 1
+}
+
+daemon_live() {
+  kill -0 "$1" 2>/dev/null
+}
+
+# 0 only when the daemon took the signal, exited on its own, and exited 0.
+daemon_stop() { # $1 = pid, $2 = signal
+  local pid="$1" sig="$2" status i
+  kill -"$sig" "$pid" 2>/dev/null || return 1
+  for ((i = 0; i < DAEMON_TICKS; i++)); do
+    daemon_live "$pid" || break
+    sleep 0.05
+  done
+  daemon_live "$pid" && return 1
+  wait "$pid"
+  status=$?
+  [ "$status" -eq 0 ]
+}
+
+# 0 when a fresh `daemon` run refuses the bus, which is only possible while a listener holds the name.
+daemon_second_refused() {
+  local out rc
+  out="$(XDG_RUNTIME_DIR="$DAEMON_RT" timeout 10 "$DAEMON_BIN" daemon </dev/null 2>&1)"
+  rc=$?
+  [ "$rc" -ne 0 ] && printf '%s' "$out" | grep -q 'held by a running daemon'
+}
+
+# Starts a daemon and waits for `ready`; the pid lands in DAEMON_LAST_PID.
+daemon_start() {
+  XDG_RUNTIME_DIR="$DAEMON_RT" "$DAEMON_BIN" daemon </dev/null >"$DAEMON_SB/daemon.log" 2>&1 &
+  DAEMON_LAST_PID=$!
+  daemon_wait "$1"
+}
+
+daemon_cleanup() {
+  local p
+  for p in $(jobs -p); do
+    kill -TERM "$p" 2>/dev/null
+  done
+  wait 2>/dev/null
+}
+
+check_daemon_lifecycle_impl() {
+  local crate="${1:-core}" out bin rc field pid problems=()
+
+  require_cargo || return 1
+  out="$(cargo build --manifest-path "$crate/Cargo.toml" --message-format=json 2>&1)" || {
+    printf 'the daemon binary does not build:\n%s\n' "$(printf '%s\n' "$out" | strip_root | grep -E '^error' | head -3)"
+    return 1
+  }
+  bin="$(printf '%s\n' "$out" | sed -n 's|.*"executable":"\([^"]*/cattinum-core\)".*|\1|p' | tail -1)"
+  if [ ! -x "$bin" ]; then
+    printf 'cargo built but reported no cattinum-core executable\n'
+    return 1
+  fi
+  DAEMON_BIN="$bin"
+  DAEMON_RT="$ROOT/$DAEMON_SB/runtime"
+  DAEMON_SOCK="$DAEMON_RT/cattinum/core.sock"
+  rm -rf -- "$DAEMON_SB"
+  mkdir -p "$DAEMON_RT"
+
+  # 1. the NDJSON contract over the pipes. The command substitution reaps the child, so a run that
+  # ends here leaves no process behind by construction.
+  printf '%s\n' '{"type":"hello","id":1}' '{"type":"snapshot","id":"s"}' 'nope' '{"type":"nope","id":9}' \
+    >"$DAEMON_SB/ask.ndjson"
+  out="$(timeout 10 "$bin" daemon --stdout <"$DAEMON_SB/ask.ndjson" 2>&1)"
+  rc=$?
+  [ "$rc" -eq 0 ] || problems+=("daemon --stdout exited $rc instead of stopping on stdin EOF")
+  for field in '"reply":{"hello"' '"mode":"stdio"' '"reply":{"snapshot"' '"pid":' '"code":"parse_error"' '"code":"unknown_type"'; do
+    printf '%s\n' "$out" | grep -qF "$field" || problems+=("stdio never replied with $field")
+  done
+  printf '%s\n' "$out" | grep -qF '"socket"' && problems+=("stdio named a socket it does not own")
+
+  # 2. the crate stays one unsafe call wide, with the deny lint it is an exception to.
+  local sites
+  sites="$(grep -ro '#\[allow(unsafe_code)\]' "$crate/src" 2>/dev/null | wc -l)"
+  [ "$sites" -eq 1 ] || problems+=("$sites unsafe_code allow site(s), expected the one poll call")
+  grep -q 'SAFETY:' "$crate/src"/*.rs || problems+=("an unsafe allow without a SAFETY comment")
+  grep -qE 'unsafe_code[[:space:]]*=[[:space:]]*"deny"' "$crate/Cargo.toml" ||
+    problems+=("the crate no longer denies unsafe_code")
+
+  # 3. socket mode: a private directory, a name the second daemon cannot steal, a clean SIGTERM.
+  if ! daemon_start 'daemon_live "$DAEMON_LAST_PID" && [ -S "$DAEMON_SOCK" ]'; then
+    problems+=("core.sock never appeared: $(head -1 "$DAEMON_SB/daemon.log" 2>/dev/null)")
+  else
+    pid="$DAEMON_LAST_PID"
+    [ "$(stat -c '%a' "$DAEMON_RT/cattinum")" = "700" ] || problems+=("the socket directory is not private")
+    daemon_second_refused || problems+=("a second daemon took the bus from the live one")
+    daemon_stop "$pid" TERM || problems+=("SIGTERM did not stop the daemon with exit 0")
+    [ ! -e "$DAEMON_SOCK" ] || problems+=("core.sock survived SIGTERM")
+
+    # 4. a killed daemon has no chance to clean up, so the next start has to take the name over.
+    if ! daemon_start 'daemon_live "$DAEMON_LAST_PID" && [ -S "$DAEMON_SOCK" ]'; then
+      problems+=("a start after a clean stop was refused")
+    else
+      pid="$DAEMON_LAST_PID"
+      kill -KILL "$pid" 2>/dev/null
+      wait "$pid" 2>/dev/null
+      if [ ! -S "$DAEMON_SOCK" ]; then
+        problems+=("the killed daemon left no stale socket, so nothing was measured")
+      else
+        # The takeover run is its own proof: a daemon that cannot re-bind over the corpse exits now
+        # with a message, while one that takes the name blocks in `poll` until `timeout` stops it
+        # (124). An inode would not do — a filesystem hands a freed number straight back, so the
+        # check could go green while the stale socket is still the one in place.
+        out="$(XDG_RUNTIME_DIR="$DAEMON_RT" timeout 5 "$DAEMON_BIN" daemon </dev/null 2>&1)"
+        rc=$?
+        if [ "$rc" -ne 124 ]; then
+          problems+=("a stale core.sock blocked the next start: $(printf '%s' "$out" | head -1)")
+        elif daemon_start 'daemon_live "$DAEMON_LAST_PID" && [ -S "$DAEMON_SOCK" ]'; then
+          # `timeout` ended the run above with SIGTERM, so only the other half of §2's pair is left.
+          daemon_stop "$DAEMON_LAST_PID" INT ||
+            problems+=("SIGINT did not stop the daemon with exit 0")
+          [ ! -e "$DAEMON_SOCK" ] || problems+=("core.sock survived SIGINT")
+        else
+          problems+=("no daemon started after a successful takeover run")
+        fi
+      fi
+    fi
+  fi
+
+  daemon_cleanup
+  if [ ${#problems[@]} -gt 0 ]; then
+    printf '%s\n' "${problems[@]}"
+    return 1
+  fi
+  printf 'daemon: stdio replies+errors, SIGTERM and SIGINT clean, core.sock unlinked, stale socket re-bound, 1 unsafe site\n'
+  return 0
+}
+
+check_daemon_lifecycle() {
+  check_daemon_lifecycle_impl core
+}
+
 # One throwaway crate per cargo break fixture, with the repo root's siblings so the
 # path-dependent tests of the real crate still pass inside it.
 break_clone_crate() {
@@ -882,7 +1041,7 @@ add_spec "Rust · theme · host tools" "hyprland-verify-config" "T003" check_hyp
 add_spec "Rust · theme · host tools" "terminal trio" "T004" check_terminal_trio
 add_spec "Rust · theme · host tools" "fonts-vietnamese" "T004" check_fonts_vietnamese
 
-add_spec "Core IPC + lifecycle" "daemon lifecycle" "T006" check_unimplemented
+add_spec "Core IPC + lifecycle" "daemon lifecycle" "T006" check_daemon_lifecycle
 add_spec "Core IPC + lifecycle" "IPC client" "T009" check_unimplemented
 add_spec "Core IPC + lifecycle" "telemetry" "T016" check_unimplemented
 
@@ -910,6 +1069,7 @@ break_supported() {
     cargo-fmt|cargo-clippy|cargo-test) return 0 ;;
     "render byte-stable"|generated-in-sync|"theme check") return 0 ;;
     hyprland-verify-config|"terminal trio"|fonts-vietnamese) return 0 ;;
+    "daemon lifecycle") return 0 ;;
   esac
   return 1
 }
@@ -993,6 +1153,15 @@ break_eval() {
       local crate; crate="$(break_clone_crate)"
       printf '\n#[test]\nfn gate_break_fails() {\n    panic!("planted fault");\n}\n' >> "$crate/tests/render.rs"
       check_cargo_test_impl "$crate"
+      ;;
+    "daemon lifecycle")
+      local crate; crate="$(break_clone_crate)"
+      sed -i 's|let _ = fs::remove_file(path);|// planted: shutdown stopped unlinking the socket|' "$crate/src/server.rs"
+      grep -q 'planted: shutdown stopped unlinking' "$crate/src/server.rs" || {
+        printf 'the fixture did not reach the shutdown path\n'
+        return 1
+      }
+      check_daemon_lifecycle_impl "$crate"
       ;;
     "render byte-stable")
       local a="$OUT/break/render-a" b="$OUT/break/render-b"

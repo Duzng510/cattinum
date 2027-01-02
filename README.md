@@ -30,7 +30,8 @@ The repo never writes to a live session. Installation is an explicit owner-run `
 - Theme: one colour source, `theme/catppuccin-mocha.toml`; regenerate with `cargo run --manifest-path core/Cargo.toml -- theme render`, verify with `... -- theme check` (exit `4` when the tree is stale). Generated outputs are listed in `AGENTS.md`.
 - Profile: `hypr/hyprland.lua` reads the active name from `$XDG_STATE_HOME/cattinum/profile` and falls back to `beauty`.
 - Terminal: `terminal/ghostty/config`, `terminal/ghostty/profiles/{beauty,eco}.conf`, `terminal/starship.toml` and `terminal/fastfetch/cattinum.jsonc` are generated from the same source, including the 16-slot ANSI ramp under `[terminal.ansi]`. They stay repo-side: no file here is linked into `$XDG_CONFIG_HOME` yet, and launching ghostty with a profile layer is `scripts/terminal.sh` (T014).
-- Docs: `docs/SPEC.md` (Vietnamese, authoritative, verbatim), `docs/HOUSE_RULES.md` (vibe v1.12, verbatim), `docs/TASKS.md` (registry), `docs/architecture.md` (process model, generated targets, install location), `docs/keybinds.md` (Vietnamese keybinding reference), `docs/adr/` (decision records).
+- Desktop bus: `cargo run --manifest-path core/Cargo.toml -- daemon --stdout` speaks NDJSON on the pipes, `... -- daemon` serves `$XDG_RUNTIME_DIR/cattinum/core.sock`. `SIGTERM` and `SIGINT` take one shutdown path that unlinks the socket; a stale one from a killed daemon is taken over by the next start. Frames and refusals: `docs/ipc-protocol.md`.
+- Docs: `docs/SPEC.md` (Vietnamese, authoritative, verbatim), `docs/HOUSE_RULES.md` (vibe v1.12, verbatim), `docs/TASKS.md` (registry), `docs/architecture.md` (process model, generated targets, install location), `docs/keybinds.md` (Vietnamese keybinding reference), `docs/ipc-protocol.md` (the bus contract), `docs/adr/` (decision records).
 
 ## Check command
 
